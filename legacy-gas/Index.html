@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --ink: #16213E;
+      --paper: #FAF7F2;
+      --gold: #B8892B;
+      --success: #2E7D5B;
+      --danger: #B3261E;
+      --muted: #8A8378;
+      --line: #E4DFD3;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: 'Inter', sans-serif;
+      padding: 32px 20px 80px;
+    }
+    .wrap { max-width: 780px; margin: 0 auto; }
+    header { margin-bottom: 28px; }
+    .eyebrow {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 12px;
+      letter-spacing: 0.12em;
+      color: var(--gold);
+      text-transform: uppercase;
+    }
+    h1 {
+      font-family: 'Space Grotesk', sans-serif;
+      font-size: 32px;
+      margin: 6px 0 0;
+    }
+    .card {
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 24px;
+      margin-bottom: 24px;
+      box-shadow: 0 1px 2px rgba(22,33,62,0.04);
+    }
+    .card h2 {
+      font-family: 'Space Grotesk', sans-serif;
+      font-size: 17px;
+      margin: 0 0 18px;
+    }
+    label {
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 6px;
+      margin-top: 14px;
+    }
+    label:first-of-type { margin-top: 0; }
+    input {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      font-size: 15px;
+      font-family: 'Inter', sans-serif;
+      background: var(--paper);
+    }
+    input:focus { outline: 2px solid var(--ink); outline-offset: 1px; }
+    button {
+      font-family: 'Space Grotesk', sans-serif;
+      font-weight: 700;
+      font-size: 14px;
+      border: none;
+      border-radius: 8px;
+      padding: 11px 20px;
+      cursor: pointer;
+    }
+    .btn-primary {
+      background: var(--ink);
+      color: #fff;
+      margin-top: 20px;
+    }
+    .btn-primary:hover { background: #223059; }
+    .btn-primary:disabled { opacity: 0.5; cursor: default; }
+    .btn-ghost {
+      background: transparent;
+      color: var(--ink);
+      border: 1px solid var(--line);
+    }
+    .result {
+      margin-top: 18px;
+      padding: 16px;
+      border-radius: 10px;
+      background: #F1F7F3;
+      border: 1px solid #CFE3D5;
+      display: none;
+    }
+    .result.show { display: block; }
+    .result .label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .url-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 13px;
+      word-break: break-all;
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .url-row span { flex: 1; }
+    .copy-btn {
+      background: var(--gold);
+      color: #fff;
+      font-family: 'Inter', sans-serif;
+      font-weight: 600;
+      font-size: 12px;
+      padding: 7px 12px;
+      flex-shrink: 0;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); }
+    th {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11px;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--muted);
+      font-weight: 500;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 100px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .badge.unused { background: #FDF3E0; color: var(--gold); }
+    .badge.used { background: #E7F2EB; color: var(--success); }
+    .row-link { color: var(--ink); text-decoration: none; font-size: 12px; border-bottom: 1px dotted var(--muted); }
+    .empty { color: var(--muted); font-size: 13.5px; padding: 8px 0; }
+    .scanner-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 4px;
+      font-family: 'Space Grotesk', sans-serif;
+      font-weight: 700;
+      font-size: 13px;
+      color: var(--ink);
+      text-decoration: none;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 9px 14px;
+    }
+    .scanner-link:hover { border-color: var(--ink); }
+    .spinner {
+      display: inline-block; width: 13px; height: 13px;
+      border: 2px solid rgba(255,255,255,0.4); border-top-color: #fff;
+      border-radius: 50%; animation: spin 0.7s linear infinite; margin-right: 6px; vertical-align: -2px;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="eyebrow">Ticket Ops</div>
+      <h1>チケット発行管理</h1>
+    </header>
+
+    <div class="card">
+      <h2>新しいチケットを発行</h2>
+      <form id="issueForm">
+        <label for="eventName">イベント名 *</label>
+        <input id="eventName" required placeholder="例：夏祭り2026">
+
+        <label for="holderName">氏名 *</label>
+        <input id="holderName" required placeholder="例：山田 太郎">
+
+        <label for="email">メールアドレス（任意・自動送信する場合）</label>
+        <input id="email" type="email" placeholder="example@mail.com">
+
+        <label for="notes">メモ（任意）</label>
+        <input id="notes" placeholder="例：VIP席">
+
+        <button type="submit" class="btn-primary" id="submitBtn">チケットを発行</button>
+      </form>
+
+      <div class="result" id="result">
+        <div class="label">発行しました。下記URLを参加者に送付してください。</div>
+        <div class="url-row">
+          <span id="resultUrl"></span>
+          <button class="copy-btn" id="copyBtn">コピー</button>
+        </div>
+        <button class="btn-ghost" id="emailBtn" style="margin-top:10px; display:none;">このメールアドレスにも送付する</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>発行済みチケット一覧</h2>
+      <div class="url-row" style="margin-bottom:6px;">
+        <span id="webAppUrlText">読み込み中…</span>
+        <button class="copy-btn" id="copyAppUrlBtn">コピー</button>
+      </div>
+      <div style="font-size:12px; color:var(--muted); margin-bottom:4px;">
+        📷 スキャナーは別ホストの <code>Scanner-standalone.html</code> を開き、上記URLを設定（⚙）に貼り付けてください。
+      </div>
+      <div style="margin-top:18px; overflow-x:auto;">
+        <table>
+          <thead>
+            <tr><th>イベント</th><th>氏名</th><th>ステータス</th><th>発行日時</th><th>使用日時</th><th>URL</th></tr>
+          </thead>
+          <tbody id="ticketBody">
+            <tr><td colspan="6" class="empty">読み込み中…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let lastIssued = null;
+
+    document.getElementById('issueForm').addEventListener('submit', function (e) {
+      e.preventDefault();
+      const btn = document.getElementById('submitBtn');
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span>発行中…';
+
+      const eventName = document.getElementById('eventName').value.trim();
+      const holderName = document.getElementById('holderName').value.trim();
+      const email = document.getElementById('email').value.trim();
+      const notes = document.getElementById('notes').value.trim();
+
+      google.script.run
+        .withSuccessHandler(function (res) {
+          btn.disabled = false;
+          btn.textContent = 'チケットを発行';
+          lastIssued = { ticketId: res.ticketId, eventName, holderName, email };
+          document.getElementById('resultUrl').textContent = res.url;
+          document.getElementById('result').classList.add('show');
+          document.getElementById('emailBtn').style.display = email ? 'inline-block' : 'none';
+          document.getElementById('issueForm').reset();
+          refreshList();
+        })
+        .withFailureHandler(function (err) {
+          btn.disabled = false;
+          btn.textContent = 'チケットを発行';
+          alert('発行に失敗しました: ' + err.message);
+        })
+        .issueTicket(eventName, holderName, email, notes);
+    });
+
+    document.getElementById('copyBtn').addEventListener('click', function () {
+      const text = document.getElementById('resultUrl').textContent;
+      navigator.clipboard.writeText(text).then(function () {
+        const btn = document.getElementById('copyBtn');
+        const orig = btn.textContent;
+        btn.textContent = 'コピー済み';
+        setTimeout(function () { btn.textContent = orig; }, 1500);
+      });
+    });
+
+    document.getElementById('emailBtn').addEventListener('click', function () {
+      if (!lastIssued) return;
+      const btn = document.getElementById('emailBtn');
+      btn.disabled = true;
+      btn.textContent = '送信中…';
+      google.script.run
+        .withSuccessHandler(function () {
+          btn.textContent = '送信しました';
+        })
+        .withFailureHandler(function (err) {
+          btn.disabled = false;
+          btn.textContent = 'このメールアドレスにも送付する';
+          alert('送信に失敗しました: ' + err.message);
+        })
+        .sendTicketByEmail(lastIssued.ticketId, lastIssued.eventName, lastIssued.holderName, lastIssued.email);
+    });
+
+    google.script.run.withSuccessHandler(function (url) {
+      document.getElementById('webAppUrlText').textContent = url;
+    }).getWebAppUrl();
+
+    document.getElementById('copyAppUrlBtn').addEventListener('click', function () {
+      const text = document.getElementById('webAppUrlText').textContent;
+      navigator.clipboard.writeText(text).then(function () {
+        const btn = document.getElementById('copyAppUrlBtn');
+        const orig = btn.textContent;
+        btn.textContent = 'コピー済み';
+        setTimeout(function () { btn.textContent = orig; }, 1500);
+      });
+    });
+
+    function refreshList() {
+      google.script.run.withSuccessHandler(renderList).listTickets();
+    }
+
+    function renderList(tickets) {
+      const body = document.getElementById('ticketBody');
+      if (!tickets.length) {
+        body.innerHTML = '<tr><td colspan="6" class="empty">まだチケットが発行されていません</td></tr>';
+        return;
+      }
+      body.innerHTML = tickets.map(function (t) {
+        const badgeClass = t.status === '使用済み' ? 'used' : 'unused';
+        return '<tr>' +
+          '<td>' + escapeHtml(t.eventName) + '</td>' +
+          '<td>' + escapeHtml(t.holderName) + '</td>' +
+          '<td><span class="badge ' + badgeClass + '">' + t.status + '</span></td>' +
+          '<td>' + t.issuedAt + '</td>' +
+          '<td>' + (t.usedAt || '—') + '</td>' +
+          '<td><a class="row-link" href="' + t.url + '" target="_blank">開く</a></td>' +
+          '</tr>';
+      }).join('');
+    }
+
+    function escapeHtml(str) {
+      const div = document.createElement('div');
+      div.textContent = str;
+      return div.innerHTML;
+    }
+
+    refreshList();
+  </script>
+</body>
+</html>

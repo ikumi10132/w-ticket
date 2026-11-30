@@ -1,0 +1,155 @@
+# W-ticket
+
+QR コードの電子チケットを発行し、入場ゲートでスマホ・タブレットのカメラで読み取って着券 (使用済みにする) するアプリです。
+Google Apps Script + スプレッドシートで作っていた版 (`legacy-gas/`) を、機能はそのままに wakalabo apps の 1 つとして AWS に作り直しました。
+
+| 画面 | URL | 使う人 | ログイン |
+|---|---|---|---|
+| 発行管理 | `/` | 管理者 | **W-SSO** (wakalabo 共通ログイン。`admin` か `app-w-ticket` グループ) |
+| スキャナー | `/scan.html` | 入場ゲートのスタッフ | **スタッフ用 PIN** (W-SSO は使わない) |
+| チケット | `/ticket.html?ticket=<ID>` | 参加者 | なし |
+
+| 機能 | 内容 |
+|---|---|
+| **発行** | イベント名・氏名 (・メールアドレス・メモ) を入れて発行。URL と QR コードが出る |
+| **送付** | URL をコピーして LINE などで送る / 設定した `@wakalabo.net` のアドレスからメールで送る / 自分のメールアプリで送る |
+| **チケット** | 参加者が URL を開くと、イベント名・氏名・QR コードが出る。使用済みになると表示が変わる |
+| **着券** | スキャナーで QR を読むと、全画面の緑「入場 OK」/ 赤「使用済みです」「無効なチケット」。QR が読めないときは手入力 |
+| **一覧** | イベント・状態・氏名で絞り込み。発行・入場の枚数、入場した日時と担当者 |
+| **設定** | スタッフ用 PIN、メールの送信元 (名前・アドレス・返信先・本文の最後に付ける文) |
+
+```
+[管理者の PC/スマホ] ─▶ CloudFront + S3 (画面)  https://w-ticket.wakalabo.net
+[スタッフのスマホ]    │
+[参加者のスマホ]      └─▶ API Gateway ─▶ Lambda ─┬─▶ DynamoDB (チケット・設定)
+                          ├ 管理者: W-SSO のトークン   └─▶ SES (メール。有効にしたときだけ)
+                          ├ スタッフ: PIN
+                          └ 参加者: ログインなし (イベント名・氏名・状態だけ返す)
+```
+
+| ディレクトリ | 内容 |
+|---|---|
+| `api/` | Lambda (TypeScript)。`logic.ts` は DynamoDB に依存しない処理 (画面からも読み込む) |
+| `web/` | 画面 (React + Vite)。`index.html` / `scan.html` / `ticket.html` の 3 ページ |
+| `infra/` | AWS CDK。S3 / CloudFront / API Gateway / Lambda / DynamoDB / SES |
+| `docs/wakalabo-apps.patch` | wakalabo-apps に W-ticket を登録する変更 |
+| `legacy-gas/` | 旧 GAS 版 (参考。デプロイしない) |
+
+## しくみの要点
+
+- **二重着券しない**: DynamoDB の条件付き更新 (「未使用」のときだけ「使用済み」にする) で、2 台で同時に読んでも 1 回しか通らない
+- **QR の中身はチケットの URL**。スキャナーは URL からも ID だけからもチケットを探せる (旧 GAS 版の QR も、ID が同じなら読める)
+- **同じ QR を続けて読まない**: 結果を出したあと 6 秒間は、同じ QR が映っていても判定しない (「入場 OK」のすぐ後に「使用済み」が出ないように)
+- **スタッフ用 PIN** は管理者が「設定」で決める。保存するのは scrypt のハッシュだけ。間違いが 1 つの端末から 10 分に 10 回を超えると止める。API 全体にもスロットリング
+- **参加者向け**の API は、イベント名・氏名・状態・使用日時だけを返す (メールアドレス・メモ・担当者は返さない)
+- **メールの送信元**は `@wakalabo.net` のアドレスだけ (画面・API・IAM の 3 か所で確かめる)
+
+## はじめて使うまで (1 回だけ)
+
+W-SSO はログイン後に、wakalabo-apps に登録した URL にしか戻りません。W-ticket は `https://w-ticket.wakalabo.net` で開くようにします (mytask・waripo と同じ)。
+
+### 0. GitHub に公開リポジトリを作る
+
+CloudShell から認証なしで clone するため、リポジトリは**公開**にします (メールアドレスなどの個人情報・秘密情報は置かない)。
+このフォルダを `w-ticket` という名前のリポジトリに push してください。
+
+### 1. 証明書を作る (CloudShell)
+
+CloudFront で使う証明書は、AWS の決まりで **us-east-1** に作ります。
+
+1. 証明書を申請し、確認用の CNAME を表示する
+   ```bash
+   ARN=$(aws acm request-certificate --region us-east-1 --domain-name w-ticket.wakalabo.net --validation-method DNS --query CertificateArn --output text) && echo "ARN=$ARN" && sleep 10 && aws acm describe-certificate --region us-east-1 --certificate-arn "$ARN" --query 'Certificate.DomainValidationOptions[0].ResourceRecord' --output table
+   ```
+2. 表示された CNAME (Name / Value) をお名前.com に登録し、状態が `ISSUED` になるまで待つ (数分〜30 分ほど)
+   ```bash
+   aws acm list-certificates --region us-east-1 --query 'CertificateSummaryList[].[DomainName,Status,CertificateArn]' --output table
+   ```
+3. `infra/cdk.json` の context に `"domainName": "w-ticket.wakalabo.net"` と `"certificateArn": "<表示された ARN>"` を書いて push する
+   (ARN は秘密情報ではありません。Claude に ARN を伝えれば書き込みます)
+
+### 2. W-ticket をデプロイする (CloudShell)
+
+1. AWS コンソール右上の `>_` アイコンで CloudShell を開く (リージョンは **ap-southeast-2**)
+2. 次をまとめて貼り付けて Enter
+
+```bash
+curl -so- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash >/dev/null && source ~/.nvm/nvm.sh && nvm install 22 >/dev/null \
+  && cd /tmp && rm -rf w-ticket && git clone --depth 1 https://github.com/ikumi10132/w-ticket.git && cd w-ticket \
+  && npm ci && npm run build && cd infra && npx cdk deploy WTicket --require-approval never
+```
+
+- 最後に `WTicket.CloudFrontDomain` が表示されます。お名前.com で `w-ticket` の CNAME をこの値に向けてください
+- コードを更新したときも、同じコマンドを貼り付けるだけです
+
+### 3. wakalabo-apps に登録してデプロイする
+
+wakalabo-apps の `shared/apps.ts` に W-ticket を足します (`docs/wakalabo-apps.patch`。ログの表示名 `shared/logs.ts` も含む)。
+
+```bash
+git apply /path/to/w-ticket/docs/wakalabo-apps.patch
+```
+
+wakalabo-apps をデプロイすると、グループ `app-w-ticket` が作られ、W-SSO のログイン画面から W-ticket に戻れるようになります
+(wakalabo-apps の README のコマンド)。ダッシュボードにも W-ticket が出ます。
+
+### 4. 使う人をグループに入れる
+
+ダッシュボード (apps.wakalabo.net) の「ユーザー管理」で、チケットを発行する人を `app-w-ticket` に入れます (admin は最初から使えます)。
+入場ゲートのスタッフは W-SSO のユーザーにする必要はありません。
+
+### 5. スタッフ用 PIN を決める
+
+`https://w-ticket.wakalabo.net` に W-SSO でログインし、「設定」でスタッフ用 PIN (6〜32 文字) を決めます。
+スタッフには、スキャナーの URL (`/scan.html`) と PIN を伝えてください。PIN を変えると、スタッフの端末は次のスキャンで入力し直しになります。
+
+## メールを送れるようにする (Amazon SES)
+
+最初は無効にしています (無効の間も「自分のメールアプリで送る」は使えます)。送信元は「設定」で `@wakalabo.net` のアドレスから選べます。
+
+1. `infra/cdk.json` の `"mail": false` を `true` にして push し、2. のコマンドでデプロイする
+   - SES がこのアカウント (新しい AWS エクスペリエンス) で使えないと、ここでエラーになります。そのときは `false` に戻してデプロイし直してください
+2. デプロイの最後に出る `WTicket.MailDkim1`〜`3` (`名前 → 値`) の 3 つを、お名前.com に **CNAME** で登録する (wakalabo.net のドメイン認証。数分〜72 時間)
+   ```bash
+   aws sesv2 get-email-identity --email-identity wakalabo.net --query '{verified:VerifiedForSendingStatus,dkim:DkimAttributes.Status}'
+   ```
+   `verified` が `true` になれば送れます
+3. SES は最初「サンドボックス」で、認証済みのアドレスにしか送れません。参加者に送るには、SES コンソールの **アカウントダッシュボード → 本番アクセスをリクエスト** から申請します (用途: イベントの入場チケットの送付、1 日の送信数の目安など)
+   - 申請が通るまでの確認用に、自分のアドレスを SES コンソールの「ID の作成 → E メールアドレス」で認証しておくと、そこには送れます
+4. 迷惑メールに入りにくくするため、お名前.com で wakalabo.net に DMARC (`_dmarc` の TXT `v=DMARC1; p=none;`) があるか確かめておくと安心です
+
+## ローカルで動かす (AWS なし)
+
+```bash
+npm install
+npm run dev:mock   # API の代わり (http://localhost:8788)。データはメモリ上で、止めると消える
+npm run dev        # 画面 (http://localhost:5173)
+```
+
+`dev:mock` は、`web/public/config.json` がなければ mock 用のものを作ります。W-SSO を通さず、管理者としてログインした状態になります。
+メールは送らず、送る内容を `dev:mock` のコンソールに表示します。スキャナーのカメラは localhost なら使えます。
+
+デプロイした API につなぐときは、デプロイ後の出力値で `web/public/config.json` を作り (`config.example.json` を参照)、
+`npx cdk deploy -c localDev=true` でデプロイしてください (localhost:5173 からの呼び出しを許可する。終わったら付けずにデプロイし直す)。
+
+```bash
+npm run typecheck
+npm test           # API のテスト (DynamoDB・SES はメモリ上の簡易版に差し替え)
+```
+
+## データとバックアップ
+
+- DynamoDB のテーブルは削除保護あり。スタックを消してもテーブルは残ります
+- ポイントインタイムリカバリ (過去 35 日の任意の時点に戻せる) を有効にしています
+- 旧 GAS 版のスプレッドシートのデータは移していません。必要なら移行用のスクリプトを作ります (ID をそのまま使えば、配布済みの QR もそのまま読めます)
+
+## 費用の目安
+
+イベントでの利用なら、ほぼ無料枠に収まります。
+
+- Lambda・API Gateway・CloudFront: 呼ばれたときだけ。個人・小規模イベントの量ならほぼ 0 円
+- DynamoDB: オンデマンド。チケット数百枚なら月 1 円未満
+- SES: 1,000 通あたり約 0.1 USD (有効にしたときだけ)
+- CloudWatch Logs: API のログは 1 か月、操作のログは 90 日で自動削除
+
+この AWS リソースには `app=w-ticket` のタグを付けてあり、ダッシュボードでアプリ別の利用料として集計されます。

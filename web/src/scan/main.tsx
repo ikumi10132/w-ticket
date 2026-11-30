@@ -1,0 +1,297 @@
+// 入場ゲートのスキャナー。スタッフは W-SSO を使わず、管理者が決めた PIN で入る。
+// PIN はこの端末 (localStorage) に覚えておき、着券のたびに X-Staff-Pin で送る。
+import { StrictMode, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { createRoot } from 'react-dom/client';
+import jsQR from 'jsqr';
+import { formatJst } from '../../../api/src/logic';
+import type { CheckinResult } from '../../../api/src/types';
+import { loadConfig } from '../shared/config';
+import { HttpError, request } from '../shared/http';
+import './scan.css';
+
+const KEY_PIN = 'wt.staff.pin';
+const KEY_OP = 'wt.staff.operator';
+/** 結果を出しておく時間 */
+const RESULT_MS = 2500;
+/** 同じ QR を続けて読んだときに無視する時間 (結果を閉じた直後に、まだ映っている同じ QR を「使用済み」にしないため) */
+const SAME_CODE_MS = 6000;
+/** 読み取りに使う画像の幅 (大きすぎると古い端末で遅くなる) */
+const SCAN_WIDTH = 640;
+
+type Shown = CheckinResult | { result: 'error'; message: string };
+
+const savedPin = () => localStorage.getItem(KEY_PIN) ?? '';
+
+function Scanner() {
+  const [ready, setReady] = useState(false);
+  const [pinOpen, setPinOpen] = useState(() => !savedPin());
+  const [pinError, setPinError] = useState('');
+  const [manualOpen, setManualOpen] = useState(false);
+  const [operator, setOperator] = useState(() => localStorage.getItem(KEY_OP) ?? '');
+  const [status, setStatus] = useState('');
+  const [shown, setShown] = useState<Shown | null>(null);
+
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const busy = useRef(false);
+  const last = useRef({ code: '', at: 0 });
+  const operatorRef = useRef(operator);
+  operatorRef.current = operator;
+  const cameraStarted = useRef(false);
+
+  useEffect(() => {
+    loadConfig().then(
+      () => setReady(true),
+      (e: Error) => setStatus(e.message),
+    );
+  }, []);
+
+  const showResult = useCallback((r: Shown) => {
+    setStatus('');
+    setShown(r);
+    navigator.vibrate?.(r.result === 'ok' ? [80] : [200, 100, 200]);
+    window.setTimeout(() => {
+      setShown(null);
+      busy.current = false;
+      last.current.at = Date.now();
+    }, RESULT_MS);
+  }, []);
+
+  const checkin = useCallback(
+    async (text: string) => {
+      busy.current = true;
+      setStatus('照合しています…');
+      try {
+        const r = await request<CheckinResult>('/staff/checkin', {
+          method: 'POST',
+          body: { ticket: text, operator: operatorRef.current.trim() },
+          headers: { 'X-Staff-Pin': savedPin() },
+        });
+        showResult(r);
+      } catch (e) {
+        setStatus('');
+        if (e instanceof HttpError && (e.status === 401 || e.status === 503)) {
+          localStorage.removeItem(KEY_PIN);
+          busy.current = false;
+          setPinError(e.status === 401 ? 'PIN が変わりました。新しい PIN を入力してください' : e.message);
+          setPinOpen(true);
+          return;
+        }
+        showResult({ result: 'error', message: e instanceof Error ? e.message : String(e) });
+      }
+    },
+    [showResult],
+  );
+
+  const startCamera = useCallback(async () => {
+    if (cameraStarted.current) return;
+    cameraStarted.current = true;
+    setStatus('カメラを起動しています…');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+      const video = videoRef.current!;
+      video.srcObject = stream;
+      await video.play();
+      setStatus('');
+    } catch (e) {
+      cameraStarted.current = false;
+      setStatus(`カメラを起動できませんでした (${(e as Error).name})。⌨ から手入力もできます`);
+      return;
+    }
+    const canvas = canvasRef.current!;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+    const tick = () => {
+      const video = videoRef.current;
+      if (video && !busy.current && video.readyState === video.HAVE_ENOUGH_DATA && video.videoWidth) {
+        const scale = Math.min(1, SCAN_WIDTH / video.videoWidth);
+        canvas.width = Math.round(video.videoWidth * scale);
+        canvas.height = Math.round(video.videoHeight * scale);
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const code = jsQR(img.data, img.width, img.height, { inversionAttempts: 'dontInvert' });
+        if (code?.data) {
+          const now = Date.now();
+          const repeat = code.data === last.current.code && now - last.current.at < SAME_CODE_MS;
+          last.current = { code: code.data, at: now };
+          if (!repeat) void checkin(code.data);
+        }
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }, [checkin]);
+
+  useEffect(() => {
+    if (ready && !pinOpen) void startCamera();
+  }, [ready, pinOpen, startCamera]);
+
+  return (
+    <>
+      <video ref={videoRef} className="video" autoPlay playsInline muted />
+      <canvas ref={canvasRef} hidden />
+
+      <div className="topbar">
+        <div className="title">入場チェック</div>
+        <div className="topbar-right">
+          <input
+            className="operator"
+            maxLength={40}
+            placeholder="担当者名"
+            aria-label="担当者名"
+            value={operator}
+            onChange={(e) => {
+              setOperator(e.target.value);
+              localStorage.setItem(KEY_OP, e.target.value.trim());
+            }}
+          />
+          <button className="icon-btn" title="チケットを手入力" aria-label="チケットを手入力" onClick={() => setManualOpen(true)}>
+            ⌨
+          </button>
+          <button
+            className="icon-btn"
+            title="この端末の PIN を消す"
+            aria-label="この端末の PIN を消す"
+            onClick={() => {
+              if (!confirm('この端末に保存した PIN を消しますか？')) return;
+              localStorage.removeItem(KEY_PIN);
+              setPinError('');
+              setPinOpen(true);
+            }}
+          >
+            🔒
+          </button>
+        </div>
+      </div>
+
+      <div className="frame" aria-hidden="true">
+        <span />
+      </div>
+      <div className="hint">QR コードを枠の中に合わせてください</div>
+      {status && (
+        <div className="status" role="status">
+          {status}
+        </div>
+      )}
+
+      {shown && <ResultOverlay r={shown} />}
+      {pinOpen && ready && (
+        <PinDialog
+          error={pinError}
+          onDone={() => {
+            setPinError('');
+            setPinOpen(false);
+          }}
+        />
+      )}
+      {manualOpen && (
+        <ManualDialog
+          onClose={() => setManualOpen(false)}
+          onSubmit={(text) => {
+            setManualOpen(false);
+            void checkin(text);
+          }}
+        />
+      )}
+    </>
+  );
+}
+
+function ResultOverlay({ r }: { r: Shown }) {
+  const who = 'holderName' in r ? `${r.holderName} 様 (${r.eventName})` : '';
+  if (r.result === 'ok') {
+    return (
+      <div className="result ok" role="alert">
+        <div className="result-icon">✓</div>
+        <div className="result-message">入場 OK</div>
+        <div className="result-sub">{who}</div>
+      </div>
+    );
+  }
+  if (r.result === 'already_used') {
+    return (
+      <div className="result bad" role="alert">
+        <div className="result-icon">!</div>
+        <div className="result-message">使用済みです</div>
+        <div className="result-sub">{who}</div>
+        <div className="result-detail">
+          {r.usedAt && `使用: ${formatJst(r.usedAt)}`}
+          {r.usedBy && ` (${r.usedBy})`}
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="result bad" role="alert">
+      <div className="result-icon">✕</div>
+      <div className="result-message">{r.result === 'error' ? '照合できません' : '無効なチケット'}</div>
+      <div className="result-sub">{r.result === 'error' ? r.message : 'このアプリで発行したチケットではありません'}</div>
+    </div>
+  );
+}
+
+function PinDialog({ error, onDone }: { error: string; onDone: () => void }) {
+  const [pin, setPin] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState(error);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setMsg('');
+    try {
+      await request('/staff/session', { method: 'POST', body: {}, headers: { 'X-Staff-Pin': pin } });
+      localStorage.setItem(KEY_PIN, pin);
+      onDone();
+    } catch (err) {
+      setMsg(err instanceof HttpError && err.status === 401 ? 'PIN が違います' : (err as Error).message);
+      setPin('');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="modal">
+      <form className="modal-box" onSubmit={submit}>
+        <h2>スタッフ用 PIN</h2>
+        <p>管理者から伝えられた PIN を入力してください。この端末に保存され、次からは入力しなくて済みます。</p>
+        <label htmlFor="pin">PIN</label>
+        <input id="pin" type="password" autoComplete="current-password" autoFocus required value={pin} onChange={(e) => setPin(e.target.value)} />
+        <div className="modal-error" role="alert">
+          {msg}
+        </div>
+        <button disabled={busy || !pin}>{busy ? '確認しています…' : 'スキャンを始める'}</button>
+      </form>
+    </div>
+  );
+}
+
+function ManualDialog({ onClose, onSubmit }: { onClose: () => void; onSubmit: (text: string) => void }) {
+  const [text, setText] = useState('');
+  return (
+    <div className="modal">
+      <form
+        className="modal-box"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (text.trim()) onSubmit(text.trim());
+        }}
+      >
+        <h2>チケットを手入力</h2>
+        <p>QR が読めないときは、チケットの URL か ID を入力してください。</p>
+        <label htmlFor="manual">チケットの URL / ID</label>
+        <input id="manual" type="text" autoComplete="off" autoFocus required value={text} onChange={(e) => setText(e.target.value)} />
+        <button>照合する</button>
+        <button type="button" className="secondary" onClick={onClose}>
+          キャンセル
+        </button>
+      </form>
+    </div>
+  );
+}
+
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <Scanner />
+  </StrictMode>,
+);

@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>チケットスキャナー</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@700;500&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jsQR/1.4.0/jsQR.js"></script>
+<style>
+  :root {
+    --ink: #16213E;
+    --gold: #B8892B;
+    --success: #2E7D5B;
+    --danger: #B3261E;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: #000;
+    font-family: 'Inter', sans-serif;
+  }
+  #video {
+    position: absolute; inset: 0;
+    width: 100%; height: 100%;
+    object-fit: cover;
+  }
+  canvas { display: none; }
+
+  .topbar {
+    position: absolute; top: 0; left: 0; right: 0;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 16px;
+    background: linear-gradient(to bottom, rgba(0,0,0,0.55), transparent);
+    z-index: 5;
+  }
+  .title {
+    font-family: 'Space Grotesk', sans-serif;
+    font-weight: 700;
+    color: #fff;
+    font-size: 15px;
+    letter-spacing: 0.02em;
+  }
+  .topbar-right { display: flex; align-items: center; gap: 8px; }
+  .operator input {
+    width: 100px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 12px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: none;
+    background: rgba(255,255,255,0.9);
+  }
+  .gear-btn {
+    width: 30px; height: 30px;
+    border-radius: 50%;
+    border: none;
+    background: rgba(255,255,255,0.15);
+    color: #fff;
+    font-size: 15px;
+    cursor: pointer;
+  }
+
+  .frame {
+    position: absolute;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    width: min(72vw, 300px);
+    height: min(72vw, 300px);
+    z-index: 4;
+  }
+  .frame::before, .frame::after,
+  .frame .c2::before, .frame .c2::after {
+    content: '';
+    position: absolute;
+    width: 34px; height: 34px;
+    border: 4px solid var(--gold);
+  }
+  .frame::before { top:0; left:0; border-right:none; border-bottom:none; border-radius: 8px 0 0 0;}
+  .frame::after { top:0; right:0; border-left:none; border-bottom:none; border-radius: 0 8px 0 0;}
+  .frame .c2::before { bottom:0; left:0; border-right:none; border-top:none; border-radius: 0 0 0 8px;}
+  .frame .c2::after { bottom:0; right:0; border-left:none; border-top:none; border-radius: 0 0 8px 0;}
+
+  .hint {
+    position: absolute;
+    bottom: 40px; left: 0; right: 0;
+    text-align: center;
+    color: rgba(255,255,255,0.85);
+    font-size: 13px;
+    z-index: 5;
+  }
+
+  .result-overlay {
+    position: absolute; inset: 0;
+    z-index: 10;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    text-align: center;
+    padding: 24px;
+    color: #fff;
+  }
+  .result-overlay.show { display: flex; }
+  .result-overlay.ok { background: var(--success); }
+  .result-overlay.bad { background: var(--danger); }
+  .result-icon { font-size: 64px; line-height: 1; margin-bottom: 14px; }
+  .result-message {
+    font-family: 'Space Grotesk', sans-serif;
+    font-weight: 700;
+    font-size: 28px;
+  }
+  .result-sub { margin-top: 10px; font-size: 16px; opacity: 0.92; }
+  .result-detail { margin-top: 4px; font-size: 13px; opacity: 0.8; }
+
+  .status-toast {
+    position: absolute;
+    bottom: 40px; left: 50%; transform: translateX(-50%);
+    background: rgba(0,0,0,0.7);
+    color: #fff;
+    font-size: 13px;
+    padding: 8px 16px;
+    border-radius: 100px;
+    z-index: 6;
+    display: none;
+    max-width: 85vw;
+    text-align: center;
+  }
+  .status-toast.show { display: block; }
+
+  .settings-overlay {
+    position: absolute; inset: 0;
+    z-index: 20;
+    background: rgba(22,33,62,0.96);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+  .settings-overlay.show { display: flex; }
+  .settings-box {
+    background: #fff;
+    border-radius: 14px;
+    padding: 22px;
+    width: 100%;
+    max-width: 360px;
+  }
+  .settings-box h2 {
+    font-family: 'Space Grotesk', sans-serif;
+    font-size: 17px;
+    color: var(--ink);
+    margin: 0 0 6px;
+  }
+  .settings-box p {
+    font-size: 12.5px;
+    color: #6b7280;
+    margin: 0 0 16px;
+    line-height: 1.6;
+  }
+  .settings-box label {
+    display: block;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink);
+    margin-bottom: 6px;
+  }
+  .settings-box input[type=text] {
+    width: 100%;
+    padding: 10px;
+    border: 1px solid #E4DFD3;
+    border-radius: 8px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 12.5px;
+    margin-bottom: 16px;
+  }
+  .settings-box button {
+    width: 100%;
+    padding: 11px;
+    border: none;
+    border-radius: 8px;
+    background: var(--ink);
+    color: #fff;
+    font-family: 'Space Grotesk', sans-serif;
+    font-weight: 700;
+    font-size: 14px;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+
+  <div class="topbar">
+    <div class="title">📷 入場チェック</div>
+    <div class="topbar-right">
+      <div class="operator"><input id="operatorName" placeholder="担当者名" /></div>
+      <button class="gear-btn" id="gearBtn" title="接続設定">⚙</button>
+    </div>
+  </div>
+
+  <div class="frame"><div class="c2"></div></div>
+  <div class="hint">QRコードを枠内に合わせてください</div>
+  <div class="status-toast" id="statusToast">カメラを起動しています…</div>
+
+  <div class="result-overlay" id="resultOverlay">
+    <div class="result-icon" id="resultIcon">✓</div>
+    <div class="result-message" id="resultMessage">入場OK</div>
+    <div class="result-sub" id="resultSub"></div>
+    <div class="result-detail" id="resultDetail"></div>
+  </div>
+
+  <div class="settings-overlay" id="settingsOverlay">
+    <div class="settings-box">
+      <h2>接続設定</h2>
+      <p>Apps ScriptでデプロイしたウェブアプリのURL（<code>…/exec</code>で終わるもの）を入力してください。この端末に保存されます。</p>
+      <label for="urlInput">ウェブアプリのURL</label>
+      <input type="text" id="urlInput" placeholder="https://script.google.com/macros/s/xxxx/exec">
+      <button id="saveUrlBtn">保存してスキャン開始</button>
+    </div>
+  </div>
+
+  <script>
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const overlay = document.getElementById('resultOverlay');
+    const toast = document.getElementById('statusToast');
+    const operatorInput = document.getElementById('operatorName');
+    const settingsOverlay = document.getElementById('settingsOverlay');
+    const urlInput = document.getElementById('urlInput');
+
+    const STORAGE_URL_KEY = 'gasWebAppUrl';
+    const STORAGE_OP_KEY = 'scannerOperatorName';
+
+    operatorInput.value = localStorage.getItem(STORAGE_OP_KEY) || '';
+    operatorInput.addEventListener('change', function () {
+      localStorage.setItem(STORAGE_OP_KEY, operatorInput.value);
+    });
+
+    document.getElementById('gearBtn').addEventListener('click', openSettings);
+    document.getElementById('saveUrlBtn').addEventListener('click', function () {
+      const url = urlInput.value.trim();
+      if (!url) { alert('URLを入力してください'); return; }
+      localStorage.setItem(STORAGE_URL_KEY, url);
+      settingsOverlay.classList.remove('show');
+      startCamera();
+    });
+
+    function openSettings() {
+      urlInput.value = localStorage.getItem(STORAGE_URL_KEY) || '';
+      settingsOverlay.classList.add('show');
+    }
+
+    let scanning = true;
+    let stream = null;
+
+    function showToast(msg) { toast.textContent = msg; toast.classList.add('show'); }
+    function hideToast() { toast.classList.remove('show'); }
+
+    async function startCamera() {
+      const webAppUrl = localStorage.getItem(STORAGE_URL_KEY);
+      if (!webAppUrl) { openSettings(); return; }
+
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'environment' }
+        });
+        video.srcObject = stream;
+        await video.play();
+        hideToast();
+        requestAnimationFrame(tick);
+      } catch (err) {
+        showToast('カメラを起動できませんでした: ' + err.message);
+      }
+    }
+
+    function tick() {
+      if (scanning && video.readyState === video.HAVE_ENOUGH_DATA) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const code = jsQR(imageData.data, imageData.width, imageData.height);
+        if (code && code.data) {
+          handleScan(code.data);
+          return; // pause loop until result is dismissed
+        }
+      }
+      requestAnimationFrame(tick);
+    }
+
+    function handleScan(text) {
+      scanning = false;
+      showToast('照合中…');
+      const webAppUrl = localStorage.getItem(STORAGE_URL_KEY);
+
+      fetch(webAppUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' }, // avoid CORS preflight
+        body: JSON.stringify({
+          action: 'checkin',
+          ticket: text,
+          operator: operatorInput.value
+        })
+      })
+        .then(function (res) { return res.json(); })
+        .then(function (res) { showResult(res); })
+        .catch(function (err) {
+          showResult({ result: 'invalid', message: '通信エラー: ' + err.message });
+        });
+    }
+
+    function showResult(res) {
+      hideToast();
+      const icon = document.getElementById('resultIcon');
+      const message = document.getElementById('resultMessage');
+      const sub = document.getElementById('resultSub');
+      const detail = document.getElementById('resultDetail');
+
+      overlay.classList.remove('ok', 'bad');
+      if (res.result === 'ok') {
+        overlay.classList.add('ok');
+        icon.textContent = '✓';
+        message.textContent = '入場OK';
+        sub.textContent = (res.holderName || '') + '（' + (res.eventName || '') + '）';
+        detail.textContent = '';
+      } else if (res.result === 'already_used') {
+        overlay.classList.add('bad');
+        icon.textContent = '⚠';
+        message.textContent = '使用済みです';
+        sub.textContent = (res.holderName || '') + '（' + (res.eventName || '') + '）';
+        detail.textContent = res.usedAt ? '使用日時: ' + res.usedAt : '';
+      } else {
+        overlay.classList.add('bad');
+        icon.textContent = '✕';
+        message.textContent = '無効なチケット';
+        sub.textContent = res.message || '';
+        detail.textContent = '';
+      }
+      overlay.classList.add('show');
+
+      setTimeout(function () {
+        overlay.classList.remove('show');
+        scanning = true;
+        requestAnimationFrame(tick);
+      }, 2500);
+    }
+
+    showToast('カメラを起動しています…');
+    startCamera();
+  </script>
+</body>
+</html>

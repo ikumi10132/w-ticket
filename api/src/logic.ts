@@ -1,0 +1,58 @@
+// DynamoDB に依存しない処理 (テストしやすいように分けている。web からも読み込む)
+
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/**
+ * QR に入っている文字列からチケット ID を取り出す。
+ * チケットの URL (…?ticket=<id>) でも、ID だけでも動く (旧 GAS 版の extractTicketId_ と同じ仕様)
+ */
+export function extractTicketId(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  const m = trimmed.match(/[?&]ticket=([^&#]+)/);
+  if (m) {
+    try {
+      return decodeURIComponent(m[1]!).trim().toLowerCase();
+    } catch {
+      return m[1]!.toLowerCase();
+    }
+  }
+  return trimmed.toLowerCase();
+}
+
+export const isTicketId = (v: string) => UUID_RE.test(v);
+export const isEmail = (v: string) => EMAIL_RE.test(v) && v.length <= 254;
+
+/** 送信元アドレスが、許可したドメイン (wakalabo.net) のものか */
+export function isAddressInDomain(address: string, domain: string): boolean {
+  if (!isEmail(address) || !domain) return false;
+  return address.toLowerCase().endsWith(`@${domain.toLowerCase()}`);
+}
+
+/** API Gateway の JWT オーソライザーは cognito:groups を "[admin app-w-ticket]" のような文字列で渡す */
+export function groupsFromClaim(claim: unknown): string[] {
+  if (Array.isArray(claim)) return claim.map(String);
+  if (typeof claim !== 'string') return [];
+  return claim
+    .replace(/^\[|\]$/g, '')
+    .split(/[\s,]+/)
+    .map((s) => s.replace(/^"|"$/g, ''))
+    .filter(Boolean);
+}
+
+export const ticketUrl = (siteUrl: string, id: string) => `${siteUrl.replace(/\/+$/, '')}/ticket.html?ticket=${id}`;
+
+export function formatJst(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return new Intl.DateTimeFormat('ja-JP', {
+    timeZone: 'Asia/Tokyo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(d);
+}
