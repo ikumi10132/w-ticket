@@ -1,16 +1,18 @@
-// 入場ゲートのスキャナー。スタッフは W-SSO を使わず、管理者が決めた PIN で入る。
+// 入場ゲートのスキャナー。スタッフは W-SSO を使わず、管理者がイベントごとに決めた PIN で入る。
+// PIN でイベントが決まり、そのイベントのチケットだけを着券する。
 // PIN はこの端末 (localStorage) に覚えておき、着券のたびに X-Staff-Pin で送る。
 import { StrictMode, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import jsQR from 'jsqr';
-import { formatJst } from '../../../api/src/logic';
-import type { CheckinResult } from '../../../api/src/types';
+import { formatDate, formatJst } from '../../../api/src/logic';
+import type { CheckinResult, StaffSession } from '../../../api/src/types';
 import { loadConfig } from '../shared/config';
 import { HttpError, request } from '../shared/http';
 import './scan.css';
 
 const KEY_PIN = 'wt.staff.pin';
 const KEY_OP = 'wt.staff.operator';
+const KEY_EVENT = 'wt.staff.event';
 /** 結果を出しておく時間 */
 const RESULT_MS = 2500;
 /** 同じ QR を続けて読んだときに無視する時間 (結果を閉じた直後に、まだ映っている同じ QR を「使用済み」にしないため) */
@@ -22,6 +24,22 @@ type Shown = CheckinResult | { result: 'error'; message: string };
 
 const savedPin = () => localStorage.getItem(KEY_PIN) ?? '';
 
+function savedEvent(): StaffSession | null {
+  try {
+    return JSON.parse(localStorage.getItem(KEY_EVENT) ?? 'null') as StaffSession | null;
+  } catch {
+    return null;
+  }
+}
+
+function forget() {
+  localStorage.removeItem(KEY_PIN);
+  localStorage.removeItem(KEY_EVENT);
+}
+
+/** PIN が違う (変わった)・イベントが終了した */
+const isPinRejected = (e: unknown) => e instanceof HttpError && (e.status === 401 || e.status === 403 || e.status === 503);
+
 function Scanner() {
   const [ready, setReady] = useState(false);
   const [pinOpen, setPinOpen] = useState(() => !savedPin());
@@ -30,6 +48,7 @@ function Scanner() {
   const [operator, setOperator] = useState(() => localStorage.getItem(KEY_OP) ?? '');
   const [status, setStatus] = useState('');
   const [shown, setShown] = useState<Shown | null>(null);
+  const [event, setEvent] = useState<StaffSession | null>(savedEvent);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -39,12 +58,33 @@ function Scanner() {
   operatorRef.current = operator;
   const cameraStarted = useRef(false);
 
+  const rejectPin = useCallback((e: unknown) => {
+    forget();
+    setEvent(null);
+    busy.current = false;
+    setPinError(e instanceof HttpError && e.status === 401 ? 'PIN が変わりました。新しい PIN を入力してください' : (e as Error).message);
+    setPinOpen(true);
+  }, []);
+
   useEffect(() => {
     loadConfig().then(
-      () => setReady(true),
+      async () => {
+        // 保存した PIN がまだ使えるか、どのイベントかを確かめる (名前が変わっていれば表示も変える)
+        const pin = savedPin();
+        if (pin) {
+          try {
+            const s = await request<StaffSession>('/staff/session', { method: 'POST', body: {}, headers: { 'X-Staff-Pin': pin } });
+            localStorage.setItem(KEY_EVENT, JSON.stringify(s));
+            setEvent(s);
+          } catch (e) {
+            if (isPinRejected(e)) rejectPin(e);
+          }
+        }
+        setReady(true);
+      },
       (e: Error) => setStatus(e.message),
     );
-  }, []);
+  }, [rejectPin]);
 
   const showResult = useCallback((r: Shown) => {
     setStatus('');
@@ -70,17 +110,11 @@ function Scanner() {
         showResult(r);
       } catch (e) {
         setStatus('');
-        if (e instanceof HttpError && (e.status === 401 || e.status === 503)) {
-          localStorage.removeItem(KEY_PIN);
-          busy.current = false;
-          setPinError(e.status === 401 ? 'PIN が変わりました。新しい PIN を入力してください' : e.message);
-          setPinOpen(true);
-          return;
-        }
+        if (isPinRejected(e)) return rejectPin(e);
         showResult({ result: 'error', message: e instanceof Error ? e.message : String(e) });
       }
     },
-    [showResult],
+    [showResult, rejectPin],
   );
 
   const startCamera = useCallback(async () => {
@@ -131,7 +165,15 @@ function Scanner() {
       <canvas ref={canvasRef} hidden />
 
       <div className="topbar">
-        <div className="title">入場チェック</div>
+        <div className="title">
+          入場チェック
+          {event && (
+            <div className="event-name">
+              {event.eventName}
+              {event.eventDate && ` ・ ${formatDate(event.eventDate)}`}
+            </div>
+          )}
+        </div>
         <div className="topbar-right">
           <input
             className="operator"
@@ -152,8 +194,9 @@ function Scanner() {
             title="この端末の PIN を消す"
             aria-label="この端末の PIN を消す"
             onClick={() => {
-              if (!confirm('この端末に保存した PIN を消しますか？')) return;
-              localStorage.removeItem(KEY_PIN);
+              if (!confirm('この端末に保存した PIN を消しますか？\n(別のイベントの PIN に切り替えるときも、ここから)')) return;
+              forget();
+              setEvent(null);
               setPinError('');
               setPinOpen(true);
             }}
@@ -177,7 +220,8 @@ function Scanner() {
       {pinOpen && ready && (
         <PinDialog
           error={pinError}
-          onDone={() => {
+          onDone={(s) => {
+            setEvent(s);
             setPinError('');
             setPinOpen(false);
           }}
@@ -220,6 +264,16 @@ function ResultOverlay({ r }: { r: Shown }) {
       </div>
     );
   }
+  if (r.result === 'wrong_event') {
+    return (
+      <div className="result bad" role="alert">
+        <div className="result-icon">✕</div>
+        <div className="result-message">別のイベントのチケット</div>
+        <div className="result-sub">{who}</div>
+        <div className="result-detail">このイベントでは入場できません</div>
+      </div>
+    );
+  }
   return (
     <div className="result bad" role="alert">
       <div className="result-icon">✕</div>
@@ -229,7 +283,7 @@ function ResultOverlay({ r }: { r: Shown }) {
   );
 }
 
-function PinDialog({ error, onDone }: { error: string; onDone: () => void }) {
+function PinDialog({ error, onDone }: { error: string; onDone: (s: StaffSession) => void }) {
   const [pin, setPin] = useState('');
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState(error);
@@ -239,9 +293,10 @@ function PinDialog({ error, onDone }: { error: string; onDone: () => void }) {
     setBusy(true);
     setMsg('');
     try {
-      await request('/staff/session', { method: 'POST', body: {}, headers: { 'X-Staff-Pin': pin } });
+      const s = await request<StaffSession>('/staff/session', { method: 'POST', body: {}, headers: { 'X-Staff-Pin': pin } });
       localStorage.setItem(KEY_PIN, pin);
-      onDone();
+      localStorage.setItem(KEY_EVENT, JSON.stringify(s));
+      onDone(s);
     } catch (err) {
       setMsg(err instanceof HttpError && err.status === 401 ? 'PIN が違います' : (err as Error).message);
       setPin('');
@@ -254,7 +309,7 @@ function PinDialog({ error, onDone }: { error: string; onDone: () => void }) {
     <div className="modal">
       <form className="modal-box" onSubmit={submit}>
         <h2>スタッフ用 PIN</h2>
-        <p>管理者から伝えられた PIN を入力してください。この端末に保存され、次からは入力しなくて済みます。</p>
+        <p>管理者から伝えられた、このイベントの PIN を入力してください。PIN でイベントが決まります。この端末に保存され、次からは入力しなくて済みます。</p>
         <label htmlFor="pin">PIN</label>
         <input id="pin" type="password" autoComplete="current-password" autoFocus required value={pin} onChange={(e) => setPin(e.target.value)} />
         <div className="modal-error" role="alert">

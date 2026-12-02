@@ -32,19 +32,22 @@ index f8ad829..d3f44dd 100644
  
  /** このダッシュボード自身 (利用料の集計にだけ使う) */
 diff --git a/shared/logs.ts b/shared/logs.ts
-index 8869db2..2bdeda0 100644
+index 8869db2..08fb485 100644
 --- a/shared/logs.ts
 +++ b/shared/logs.ts
-@@ -209,6 +209,16 @@ export const ACTION_LABELS: Record<string, Record<string, string>> = {
+@@ -209,6 +209,19 @@ export const ACTION_LABELS: Record<string, Record<string, string>> = {
      'GET /search': '検索',
      'GET /public/{token}': '共有リンクを開く (ログインなし)',
    },
 +  'w-ticket': {
-+    'GET /tickets': '発行済みの一覧を表示',
-+    'POST /tickets': 'チケットを発行',
++    'GET /events': 'イベントの一覧を表示',
++    'POST /events': 'イベントを作る',
++    'PUT /events/{id}': 'イベントを変更 (名前・スタッフ用 PIN・メール・受付中/終了)',
++    'GET /events/{id}/tickets': 'イベントのチケットの一覧を表示',
++    'POST /events/{id}/tickets': 'チケットを発行',
 +    'POST /tickets/{id}/email': 'チケットをメールで送る',
-+    'GET /settings': '設定を表示',
-+    'PUT /settings': '設定を変更 (メール・スタッフ用 PIN)',
++    'GET /settings': '共通設定を表示',
++    'PUT /settings': '共通設定を変更 (メールの既定の送信元)',
 +    'POST /staff/session': 'スキャナーに PIN で入る',
 +    'POST /staff/checkin': '着券 (スキャナー)',
 +    'GET /public/tickets/{id}': 'チケットを表示 (参加者・ログインなし)',

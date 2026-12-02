@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import type { APIGatewayProxyEventV2, APIGatewayProxyStructuredResultV2 } from 'aws-lambda';
-import type { CheckinResult, PublicTicket, SettingsView, Ticket } from '../src/types.js';
+import type { CheckinResult, EventItem, PublicTicket, SettingsView, StaffSession, Ticket } from '../src/types.js';
 import { sentMails, store } from './memory-db.js';
 
 process.env.TABLE_NAME = 'ticket';
@@ -43,14 +43,15 @@ async function call<T>(
 
 const PIN = 'gate-2026';
 
-async function setPin() {
-  const r = await call<SettingsView>('PUT /settings', { claims: ADMIN, body: { staffPin: PIN } });
-  assert.equal(r.status, 200);
+async function newEvent(body: Record<string, unknown> = {}) {
+  const r = await call<EventItem>('POST /events', { claims: ADMIN, body: { name: '夏祭り', date: '2026-08-01', staffPin: PIN, ...body } });
+  assert.equal(r.status, 201, r.body.message);
+  return r.body;
 }
 
-async function issue(extra: Record<string, unknown> = {}) {
-  const r = await call<Ticket>('POST /tickets', { claims: MEMBER, body: { eventName: '夏祭り', holderName: '山田 太郎', ...extra } });
-  assert.equal(r.status, 201);
+async function issue(eventId: string, extra: Record<string, unknown> = {}) {
+  const r = await call<Ticket>('POST /events/{id}/tickets', { claims: MEMBER, id: eventId, body: { holderName: '山田 太郎', ...extra } });
+  assert.equal(r.status, 201, r.body.message);
   return r.body;
 }
 
@@ -61,21 +62,29 @@ beforeEach(() => {
 });
 
 test('W-SSO: ログインなし・権限のないグループは使えない', async () => {
-  assert.equal((await call('GET /tickets')).status, 401);
-  assert.equal((await call('GET /tickets', { claims: OTHER })).status, 403);
-  assert.equal((await call('GET /tickets', { claims: MEMBER })).status, 200);
-  assert.equal((await call('GET /tickets', { claims: ADMIN })).status, 200);
+  assert.equal((await call('GET /events')).status, 401);
+  assert.equal((await call('GET /events', { claims: OTHER })).status, 403);
+  assert.equal((await call('GET /events', { claims: MEMBER })).status, 200);
+  assert.equal((await call('GET /events', { claims: ADMIN })).status, 200);
 });
 
-test('発行 → 参加者の表示 → 着券 → 2 回目は使用済み', async () => {
-  await setPin();
-  const t = await issue({ email: 'taro@example.com', notes: 'VIP' });
+test('イベントを作る → 発行 → 参加者の表示 → 着券 → 2 回目は使用済み', async () => {
+  const ev = await newEvent();
+  assert.equal(ev.staffPinSet, true);
+  assert.equal(ev.status, 'open');
+  const t = await issue(ev.id, { email: 'taro@example.com', notes: 'VIP' });
   assert.equal(t.status, 'unused');
+  assert.equal(t.eventId, ev.id);
+  assert.equal(t.eventName, '夏祭り');
   assert.equal(t.issuedBy, 'admin@example.com');
 
   const pub = await call<PublicTicket>('GET /public/tickets/{id}', { id: t.id });
   assert.equal(pub.status, 200);
-  assert.deepEqual(Object.keys(pub.body).sort(), ['eventName', 'holderName', 'status', 'usedAt']);
+  assert.deepEqual(Object.keys(pub.body).sort(), ['eventDate', 'eventName', 'holderName', 'status', 'usedAt']);
+  assert.equal(pub.body.eventDate, '2026-08-01');
+
+  const session = await call<StaffSession>('POST /staff/session', { pin: PIN });
+  assert.deepEqual(session.body, { eventId: ev.id, eventName: '夏祭り', eventDate: '2026-08-01' });
 
   const url = `https://w-ticket.wakalabo.net/ticket.html?ticket=${t.id}`;
   const first = await call<CheckinResult>('POST /staff/checkin', { pin: PIN, body: { ticket: url, operator: '受付A' } });
@@ -85,31 +94,81 @@ test('発行 → 参加者の表示 → 着券 → 2 回目は使用済み', asy
   assert.equal(second.body.result, 'already_used');
   assert.equal(second.body.result === 'already_used' && second.body.usedBy, '受付A');
 
-  const list = await call<Ticket[]>('GET /tickets', { claims: ADMIN });
+  const list = await call<Ticket[]>('GET /events/{id}/tickets', { claims: ADMIN, id: ev.id });
+  assert.equal(list.body.length, 1);
   assert.equal(list.body[0]!.status, 'used');
-  const after = await call<PublicTicket>('GET /public/tickets/{id}', { id: t.id });
-  assert.equal(after.body.status, 'used');
+  const events = await call<EventItem[]>('GET /events', { claims: ADMIN });
+  assert.equal(events.body[0]!.ticketCount, 1);
+  assert.equal(events.body[0]!.usedCount, 1);
 });
 
-test('スタッフ: PIN が未設定・違う・正しい', async () => {
-  assert.equal((await call('POST /staff/session', { pin: 'x' })).status, 503);
-  await setPin();
+test('イベントごと: PIN でイベントが決まり、別のイベントのチケットは着券しない', async () => {
+  const a = await newEvent({ name: '夏祭り', staffPin: 'natsu-111' });
+  const b = await newEvent({ name: '秋祭り', staffPin: 'aki-22222' });
+  const ta = await issue(a.id);
+  const tb = await issue(b.id, { holderName: '佐藤 花子' });
+
+  assert.equal((await call<StaffSession>('POST /staff/session', { pin: 'aki-22222' })).body.eventName, '秋祭り');
+  const wrong = await call<CheckinResult>('POST /staff/checkin', { pin: 'aki-22222', body: { ticket: ta.id } });
+  assert.deepEqual(wrong.body, { result: 'wrong_event', holderName: '山田 太郎', eventName: '夏祭り' });
+  // 着券していない
+  assert.equal((await call<PublicTicket>('GET /public/tickets/{id}', { id: ta.id })).body.status, 'unused');
+  assert.equal((await call<CheckinResult>('POST /staff/checkin', { pin: 'aki-22222', body: { ticket: tb.id } })).body.result, 'ok');
+
+  // 一覧もイベントごと
+  const la = await call<Ticket[]>('GET /events/{id}/tickets', { claims: ADMIN, id: a.id });
+  assert.deepEqual(la.body.map((t) => t.id), [ta.id]);
+});
+
+test('イベントごと: 同じ PIN は使えない・PIN を変えると古い PIN では入れない', async () => {
+  const a = await newEvent({ staffPin: 'same-pin-1' });
+  const dup = await call('POST /events', { claims: ADMIN, body: { name: '別', staffPin: 'same-pin-1' } });
+  assert.equal(dup.status, 409);
+  // 同じイベントに同じ PIN を入れ直すのはよい
+  assert.equal((await call('PUT /events/{id}', { claims: ADMIN, id: a.id, body: { staffPin: 'same-pin-1' } })).status, 200);
+
+  assert.equal((await call('PUT /events/{id}', { claims: ADMIN, id: a.id, body: { staffPin: 'new-pin-22' } })).status, 200);
+  assert.equal((await call('POST /staff/session', { pin: 'same-pin-1' })).status, 401);
+  assert.equal((await call('POST /staff/session', { pin: 'new-pin-22' })).status, 200);
+  // 古い PIN は、ほかのイベントで使えるようになる
+  assert.equal((await call('POST /events', { claims: ADMIN, body: { name: '別', staffPin: 'same-pin-1' } })).status, 201);
+  // PIN は保存しない
+  const dump = JSON.stringify([...store.values()]);
+  assert.ok(!dump.includes('same-pin-1') && !dump.includes('new-pin-22'));
+});
+
+test('イベントごと: 終了したイベントは PIN で入れず、発行もできない', async () => {
+  const ev = await newEvent();
+  const t = await issue(ev.id);
+  const closed = await call<EventItem>('PUT /events/{id}', { claims: ADMIN, id: ev.id, body: { status: 'closed' } });
+  assert.equal(closed.body.status, 'closed');
+  assert.equal(closed.body.staffPinSet, true);
+  assert.equal((await call('POST /staff/session', { pin: PIN })).status, 403);
+  assert.equal((await call('POST /staff/checkin', { pin: PIN, body: { ticket: t.id } })).status, 403);
+  assert.equal((await call('POST /events/{id}/tickets', { claims: ADMIN, id: ev.id, body: { holderName: 'x' } })).status, 400);
+  // 参加者のチケットはそのまま見られる
+  assert.equal((await call('GET /public/tickets/{id}', { id: t.id })).status, 200);
+  await call('PUT /events/{id}', { claims: ADMIN, id: ev.id, body: { status: 'open' } });
+  assert.equal((await call('POST /staff/session', { pin: PIN })).status, 200);
+});
+
+test('スタッフ: PIN が違う・ない', async () => {
+  assert.equal((await call('POST /staff/session', { pin: 'nothing-yet' })).status, 401);
+  await newEvent();
   assert.equal((await call('POST /staff/session', { pin: 'wrong-pin' })).status, 401);
   assert.equal((await call('POST /staff/session')).status, 401);
   assert.equal((await call('POST /staff/session', { pin: PIN })).status, 200);
-  // PIN は保存しない (ハッシュだけ)
-  assert.ok(!JSON.stringify([...store.values()]).includes(PIN));
 });
 
 test('スタッフ: 同じ端末から何度も間違えると止める', async () => {
-  await setPin();
+  await newEvent();
   for (let i = 0; i < 10; i++) assert.equal((await call('POST /staff/session', { pin: `bad-${i}xx`, ip: '1.2.3.4' })).status, 401);
   assert.equal((await call('POST /staff/session', { pin: PIN, ip: '1.2.3.4' })).status, 429);
   assert.equal((await call('POST /staff/session', { pin: PIN, ip: '5.6.7.8' })).status, 200);
 });
 
 test('スタッフ: 無効なチケット', async () => {
-  await setPin();
+  await newEvent();
   for (const ticket of ['hello', '00000000-0000-0000-0000-000000000000', '', 'https://x/ticket.html?ticket=zzz']) {
     const r = await call<CheckinResult>('POST /staff/checkin', { pin: PIN, body: { ticket } });
     assert.deepEqual(r.body, { result: 'invalid' });
@@ -117,18 +176,23 @@ test('スタッフ: 無効なチケット', async () => {
 });
 
 test('スタッフ: PIN は管理者 API に使えない', async () => {
-  await setPin();
-  assert.equal((await call('GET /tickets', { pin: PIN })).status, 401);
+  await newEvent();
+  assert.equal((await call('GET /events', { pin: PIN })).status, 401);
 });
 
 test('入力チェック', async () => {
-  assert.equal((await call('POST /tickets', { claims: ADMIN, body: { eventName: '', holderName: 'a' } })).status, 400);
-  assert.equal((await call('POST /tickets', { claims: ADMIN, body: { eventName: 'a', holderName: 'b', email: 'bad' } })).status, 400);
-  assert.equal((await call('PUT /settings', { claims: ADMIN, body: { staffPin: '123' } })).status, 400);
+  assert.equal((await call('POST /events', { claims: ADMIN, body: { name: '' } })).status, 400);
+  assert.equal((await call('POST /events', { claims: ADMIN, body: { name: 'a', staffPin: '123' } })).status, 400);
+  assert.equal((await call('POST /events', { claims: ADMIN, body: { name: 'a', date: '8/1' } })).status, 400);
+  assert.equal((await call('POST /events', { claims: ADMIN, body: { name: 'a', mail: { fromAddress: 'me@gmail.com' } } })).status, 400);
+  const ev = await newEvent();
+  assert.equal((await call('POST /events/{id}/tickets', { claims: ADMIN, id: ev.id, body: { holderName: '' } })).status, 400);
+  assert.equal((await call('POST /events/{id}/tickets', { claims: ADMIN, id: ev.id, body: { holderName: 'b', email: 'bad' } })).status, 400);
+  assert.equal((await call('POST /events/{id}/tickets', { claims: ADMIN, id: '00000000-0000-0000-0000-000000000000', body: { holderName: 'b' } })).status, 404);
   assert.equal((await call('GET /public/tickets/{id}', { id: 'not-a-uuid' })).status, 404);
 });
 
-test('設定: 送信元は @wakalabo.net だけ', async () => {
+test('共通の設定: 送信元は @wakalabo.net だけ', async () => {
   const ng = await call('PUT /settings', { claims: ADMIN, body: { mail: { fromName: 'x', fromAddress: 'me@gmail.com' } } });
   assert.equal(ng.status, 400);
   const ok = await call<SettingsView>('PUT /settings', {
@@ -137,29 +201,32 @@ test('設定: 送信元は @wakalabo.net だけ', async () => {
   });
   assert.equal(ok.status, 200);
   assert.equal(ok.body.mail.fromAddress, 'info@wakalabo.net');
-  assert.equal(ok.body.staffPinSet, false);
   const get = await call<SettingsView>('GET /settings', { claims: MEMBER });
   assert.equal(get.body.mail.fromName, 'わかラボ受付');
   assert.equal(get.body.mailDomain, 'wakalabo.net');
 });
 
-test('メール: 設定した送信元から送る', async () => {
+test('メール: 共通の送信元に、イベントで入れた項目を重ねて送る', async () => {
   await call('PUT /settings', {
     claims: ADMIN,
     body: { mail: { fromName: 'わかラボ受付', fromAddress: 'info@wakalabo.net', replyTo: 'help@example.com', footer: '会場: 本館' } },
   });
-  const t = await issue({ email: 'taro@example.com' });
+  const ev = await newEvent({ mail: { fromName: '', fromAddress: 'natsu@wakalabo.net', replyTo: '', footer: '雨天決行' } });
+  assert.equal(ev.mail.fromAddress, 'natsu@wakalabo.net');
+  const t = await issue(ev.id, { email: 'taro@example.com' });
   const r = await call<Ticket>('POST /tickets/{id}/email', { claims: MEMBER, id: t.id });
   assert.equal(r.status, 200);
   assert.ok(r.body.emailedAt);
   const m = sentMails[0] as any;
-  assert.match(m.FromEmailAddress, /^=\?UTF-8\?B\?.+\?= <info@wakalabo\.net>$/);
+  assert.match(m.FromEmailAddress, /^=\?UTF-8\?B\?.+\?= <natsu@wakalabo\.net>$/);
   assert.deepEqual(m.Destination.ToAddresses, ['taro@example.com']);
   assert.deepEqual(m.ReplyToAddresses, ['help@example.com']);
   const body = m.Content.Simple.Body.Text.Data as string;
   assert.ok(body.includes(`https://w-ticket.wakalabo.net/ticket.html?ticket=${t.id}`));
-  assert.ok(body.includes('会場: 本館'));
+  assert.ok(body.includes('雨天決行'));
+  assert.ok(!body.includes('会場: 本館'));
+  assert.ok(body.includes('開催日: 2026年8月1日(土)'));
 
-  const noMail = await issue();
+  const noMail = await issue(ev.id);
   assert.equal((await call('POST /tickets/{id}/email', { claims: MEMBER, id: noMail.id })).status, 400);
 });

@@ -178,7 +178,9 @@ export class WTicketStack extends cdk.Stack {
 
     // 管理者 (W-SSO のトークン。グループは Lambda で確かめる)
     const adminRoutes: [string, apigw.HttpMethod[]][] = [
-      ['/tickets', [GET, POST]],
+      ['/events', [GET, POST]],
+      ['/events/{id}', [PUT]],
+      ['/events/{id}/tickets', [GET, POST]],
       ['/tickets/{id}/email', [POST]],
       ['/settings', [GET, PUT]],
     ];

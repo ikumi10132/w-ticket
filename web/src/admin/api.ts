@@ -1,4 +1,4 @@
-import type { SettingsInput, SettingsView, Ticket, TicketInput } from '../../../api/src/types';
+import type { EventInput, EventItem, SettingsInput, SettingsView, Ticket, TicketInput } from '../../../api/src/types';
 import { getConfig } from '../shared/config';
 import { HttpError, request } from '../shared/http';
 import { getAccessToken } from '../shared/wsso-client';
@@ -19,8 +19,11 @@ async function call<T>(path: string, method = 'GET', body?: unknown): Promise<T>
 const enc = encodeURIComponent;
 
 export const api = {
-  tickets: () => call<Ticket[]>('/tickets'),
-  issue: (t: TicketInput) => call<Ticket>('/tickets', 'POST', t),
+  events: () => call<EventItem[]>('/events'),
+  createEvent: (e: EventInput) => call<EventItem>('/events', 'POST', e),
+  saveEvent: (id: string, e: EventInput) => call<EventItem>(`/events/${enc(id)}`, 'PUT', e),
+  tickets: (eventId: string) => call<Ticket[]>(`/events/${enc(eventId)}/tickets`),
+  issue: (eventId: string, t: TicketInput) => call<Ticket>(`/events/${enc(eventId)}/tickets`, 'POST', t),
   email: (id: string) => call<Ticket>(`/tickets/${enc(id)}/email`, 'POST', {}),
   settings: () => call<SettingsView>('/settings'),
   saveSettings: (s: SettingsInput) => call<SettingsView>('/settings', 'PUT', s),

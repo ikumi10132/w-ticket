@@ -6,7 +6,6 @@ import { api } from './api';
 import { copyText, mailtoHref, qrDataUrl } from './util';
 
 export function IssuePage(p: Shared) {
-  const [eventName, setEventName] = useState(() => localStorage.getItem('wt.lastEvent') ?? '');
   const [holderName, setHolderName] = useState('');
   const [email, setEmail] = useState('');
   const [notes, setNotes] = useState('');
@@ -17,11 +16,9 @@ export function IssuePage(p: Shared) {
     e.preventDefault();
     setBusy(true);
     try {
-      const t = await api.issue({ eventName, holderName, email, notes });
+      const t = await api.issue(p.event.id, { holderName, email, notes });
       setIssued(t);
       p.upsert(t);
-      localStorage.setItem('wt.lastEvent', eventName.trim());
-      // 同じイベントを続けて発行しやすいように、イベント名だけ残す
       setHolderName('');
       setEmail('');
       setNotes('');
@@ -36,16 +33,22 @@ export function IssuePage(p: Shared) {
     <>
       <form className="card" onSubmit={submit}>
         <h1 className="card-title">チケットを発行</h1>
-        <div className="field-row">
-          <label className="field">
-            イベント名 (必須)
-            <input className="input" required maxLength={100} value={eventName} onChange={(e) => setEventName(e.target.value)} placeholder="例: 夏祭り 2026" />
-          </label>
-          <label className="field">
-            氏名 (必須)
-            <input className="input" required maxLength={100} value={holderName} onChange={(e) => setHolderName(e.target.value)} placeholder="例: 山田 太郎" />
-          </label>
-        </div>
+        {p.event.status === 'closed' && (
+          <div className="notice notice-warn">このイベントは終了しています。発行するには「イベントの設定」で受付中に戻してください。</div>
+        )}
+        {p.event.status === 'open' && !p.event.staffPinSet && (
+          <div className="notice notice-warn">
+            スタッフ用 PIN がまだありません。入場ゲートで使う前に{' '}
+            <button type="button" className="link-button" onClick={() => p.go('settings')}>
+              イベントの設定
+            </button>{' '}
+            で決めてください。
+          </div>
+        )}
+        <label className="field">
+          氏名 (必須)
+          <input className="input" required maxLength={100} value={holderName} onChange={(e) => setHolderName(e.target.value)} placeholder="例: 山田 太郎" />
+        </label>
         <div className="field-row">
           <label className="field">
             <span>
@@ -61,7 +64,7 @@ export function IssuePage(p: Shared) {
           </label>
         </div>
         <div className="btn-row">
-          <button className="btn btn-primary" disabled={busy}>
+          <button className="btn btn-primary" disabled={busy || p.event.status === 'closed'}>
             {busy ? '発行しています…' : 'チケットを発行'}
           </button>
         </div>
@@ -124,7 +127,7 @@ function Issued({ ticket, onChange, ...p }: Shared & { ticket: Ticket; onChange:
               </button>
             )}
             {ticket.email && (
-              <a className="btn btn-small" href={mailtoHref(ticket)}>
+              <a className="btn btn-small" href={mailtoHref(ticket, p.event, p.event.mail.footer || p.defaults?.mail.footer || '')}>
                 自分のメールアプリで送る
               </a>
             )}

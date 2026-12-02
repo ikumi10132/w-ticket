@@ -1,16 +1,19 @@
 // W-ticket の API (API Gateway HTTP API → この Lambda 1 つ)
 //
-// 管理者 (W-SSO でログイン。admin か app-w-ticket グループ)
-//   GET  /tickets                発行済みの一覧
-//   POST /tickets                発行
-//   POST /tickets/{id}/email     チケットの URL をメールで送る
-//   GET  /settings               設定 (メールの送信元・スタッフ用 PIN が設定済みか)
-//   PUT  /settings               設定を変える
-// スタッフ (W-SSO は使わない。ヘッダー X-Staff-Pin の PIN で確認)
-//   POST /staff/session          PIN が正しいか
-//   POST /staff/checkin          着券
+// 管理者 (W-SSO でログイン。admin か app-w-ticket グループ)。管理画面はイベントごと
+//   GET  /events                     イベントの一覧 (発行・入場の枚数つき)
+//   POST /events                     イベントを作る
+//   PUT  /events/{id}                イベントを変える (名前・日付・受付中/終了・スタッフ用 PIN・メール)
+//   GET  /events/{id}/tickets        そのイベントのチケット
+//   POST /events/{id}/tickets        そのイベントのチケットを発行
+//   POST /tickets/{id}/email         チケットの URL をメールで送る
+//   GET  /settings                   アプリ共通の設定 (メールの既定の送信元)
+//   PUT  /settings                   アプリ共通の設定を変える
+// スタッフ (W-SSO は使わない。ヘッダー X-Staff-Pin の PIN で確認。PIN はイベントごとで、PIN からイベントが決まる)
+//   POST /staff/session              PIN が正しいか (そのイベントを返す)
+//   POST /staff/checkin              着券 (PIN のイベントのチケットだけ)
 // 参加者 (ログインなし)
-//   GET  /public/tickets/{id}    チケットの表示 (イベント名・氏名・状態だけ)
+//   GET  /public/tickets/{id}        チケットの表示 (イベント名・日付・氏名・状態だけ)
 import { randomUUID } from 'node:crypto';
 import type {
   APIGatewayProxyEventV2,
@@ -20,14 +23,16 @@ import type {
 import * as db from './db.js';
 import { extractTicketId, groupsFromClaim, isAddressInDomain, isEmail, isTicketId } from './logic.js';
 import { sendTicketMail } from './mail.js';
-import { hashPin, verifyPin } from './pin.js';
+import { newPinSecret, pinKey } from './pin.js';
 import {
   STAFF_PIN_MAX,
   STAFF_PIN_MIN,
   type CheckinResult,
+  type EventItem,
   type MailSettings,
   type PublicTicket,
   type SettingsView,
+  type StaffSession,
   type Ticket,
 } from './types.js';
 
@@ -95,9 +100,74 @@ function settingsView(s: db.StoredSettings): SettingsView {
     mail: { ...defaultMail(), ...s.mail },
     mailEnabled: MAIL_ENABLED,
     mailDomain: MAIL_DOMAIN,
-    staffPinSet: !!s.pinHash,
-    staffPinUpdatedAt: s.pinUpdatedAt ?? null,
   };
+}
+
+/** メールの項目を確かめる。allowEmpty はイベントの上書き用 (空なら共通の設定を使う) */
+function parseMail(v: unknown, allowEmpty: boolean): MailSettings {
+  const m = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>;
+  const mail: MailSettings = {
+    fromName: str(m.fromName, 60),
+    fromAddress: str(m.fromAddress, 254).toLowerCase(),
+    replyTo: str(m.replyTo, 254),
+    footer: str(m.footer, 1000),
+  };
+  if (!(allowEmpty && !mail.fromAddress) && !isAddressInDomain(mail.fromAddress, MAIL_DOMAIN)) {
+    throw new HttpError(400, `送信元は @${MAIL_DOMAIN} のアドレスにしてください`);
+  }
+  if (mail.replyTo && !isEmail(mail.replyTo)) throw new HttpError(400, '返信先のメールアドレスの形が正しくありません');
+  return mail;
+}
+
+const emptyMail = (): MailSettings => ({ fromName: '', fromAddress: '', replyTo: '', footer: '' });
+
+/** 共通の設定に、イベントで入れた項目を重ねる */
+function mailFor(e: db.StoredEvent | null, s: db.StoredSettings): MailSettings {
+  const base = settingsView(s).mail;
+  if (!e) return base;
+  const out = { ...base };
+  for (const k of Object.keys(out) as (keyof MailSettings)[]) if (e.mail?.[k]) out[k] = e.mail[k];
+  return out;
+}
+
+// ---------- イベント ----------
+
+function eventView(e: db.StoredEvent, tickets: Ticket[] = []): EventItem {
+  const mine = tickets.filter((t) => belongsTo(t, e));
+  return {
+    id: e.id,
+    name: e.name,
+    date: e.date,
+    status: e.status,
+    mail: { ...emptyMail(), ...e.mail },
+    staffPinSet: !!e.pinKey,
+    staffPinUpdatedAt: e.pinUpdatedAt ?? null,
+    createdAt: e.createdAt,
+    ticketCount: mine.length,
+    usedCount: mine.filter((t) => t.status === 'used').length,
+  };
+}
+
+/** イベント機能より前のチケット (eventId なし) は、イベント名が同じならそのイベントのものとして扱う */
+const belongsTo = (t: Ticket, e: db.StoredEvent) => (t.eventId ? t.eventId === e.id : t.eventName === e.name);
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function parsePin(v: unknown): string {
+  const pin = typeof v === 'string' ? v : '';
+  if (pin.length < STAFF_PIN_MIN || pin.length > STAFF_PIN_MAX || /\s/.test(pin)) {
+    throw new HttpError(400, `スタッフ用 PIN は空白なしの ${STAFF_PIN_MIN}〜${STAFF_PIN_MAX} 文字にしてください`);
+  }
+  return pin;
+}
+
+let secretCache: string | undefined;
+const secret = async () => (secretCache ??= await db.pinSecret(newPinSecret));
+
+async function requireEvent(id: string): Promise<db.StoredEvent> {
+  const e = isTicketId(id) ? await db.getEvent(id) : null;
+  if (!e) throw new HttpError(404, 'イベントが見つかりません');
+  return e;
 }
 
 // ---------- 管理者の名前 (発行者として記録する。W-SSO のメールアドレス) ----------
@@ -135,20 +205,63 @@ async function adminRoute(event: APIGatewayProxyEventV2WithJWTAuthorizer, sub: s
   const now = new Date().toISOString();
 
   switch (event.routeKey) {
-    case 'GET /tickets':
-      return json(200, await db.listTickets());
+    case 'GET /events': {
+      const [events, tickets] = await Promise.all([db.listEvents(), db.listTickets()]);
+      return json(200, events.map((e) => eventView(e, tickets)));
+    }
 
-    case 'POST /tickets': {
+    case 'POST /events':
+    case 'PUT /events/{id}': {
       const b = parseBody(event);
-      const eventName = str(b.eventName);
+      const create = event.routeKey === 'POST /events';
+      const cur = create ? null : await requireEvent(id);
+      const next: db.StoredEvent = cur
+        ? { ...cur, updatedAt: now, updatedBy: sub }
+        : { id: randomUUID(), name: '', date: '', status: 'open', mail: emptyMail(), createdAt: now, updatedAt: now, updatedBy: sub };
+      if (b.name !== undefined || create) next.name = str(b.name);
+      if (!next.name) throw new HttpError(400, 'イベント名を入力してください');
+      if (b.date !== undefined) next.date = str(b.date, 10);
+      if (next.date && !DATE_RE.test(next.date)) throw new HttpError(400, '開催日は YYYY-MM-DD で入力してください');
+      if (b.status !== undefined) {
+        if (b.status !== 'open' && b.status !== 'closed') throw new HttpError(400, '状態が正しくありません');
+        next.status = b.status;
+      }
+      if (b.mail !== undefined) next.mail = parseMail(b.mail, true);
+
+      let newPinKey: string | undefined;
+      if (b.staffPin !== undefined) {
+        newPinKey = pinKey(parsePin(b.staffPin), await secret());
+        next.pinUpdatedAt = now;
+      }
+      try {
+        await db.saveEvent(next, { create, newPinKey, oldPinKey: cur?.pinKey });
+      } catch (e) {
+        if (e instanceof db.PinInUseError) throw new HttpError(409, 'この PIN は別のイベントで使われています。別の PIN にしてください');
+        throw e;
+      }
+      if (newPinKey) next.pinKey = newPinKey;
+      const tickets = create ? [] : await db.listTickets();
+      return json(create ? 201 : 200, eventView(next, tickets));
+    }
+
+    case 'GET /events/{id}/tickets': {
+      const e = await requireEvent(id);
+      return json(200, (await db.listTickets()).filter((t) => belongsTo(t, e)));
+    }
+
+    case 'POST /events/{id}/tickets': {
+      const e = await requireEvent(id);
+      if (e.status === 'closed') throw new HttpError(400, 'このイベントは終了しています。発行するには「設定」で受付中に戻してください');
+      const b = parseBody(event);
       const holderName = str(b.holderName);
       const email = str(b.email, 254);
-      if (!eventName || !holderName) throw new HttpError(400, 'イベント名と氏名を入力してください');
+      if (!holderName) throw new HttpError(400, '氏名を入力してください');
       if (email && !isEmail(email)) throw new HttpError(400, 'メールアドレスの形が正しくありません');
       const token = header(event, 'authorization').replace(/^Bearer\s+/i, '');
       const ticket: Ticket = {
         id: randomUUID(),
-        eventName,
+        eventId: e.id,
+        eventName: e.name,
         holderName,
         email,
         notes: str(b.notes, 500),
@@ -168,12 +281,13 @@ async function adminRoute(event: APIGatewayProxyEventV2WithJWTAuthorizer, sub: s
       const ticket = isTicketId(id) ? await db.getTicket(id) : null;
       if (!ticket) throw new HttpError(404, 'チケットが見つかりません');
       if (!ticket.email) throw new HttpError(400, 'このチケットにはメールアドレスがありません');
-      const mail = settingsView(await settings()).mail;
+      const ev = ticket.eventId ? await db.getEvent(ticket.eventId) : null;
+      const mail = mailFor(ev, await settings());
       try {
-        await sendTicketMail(ticket, mail, SITE_URL);
+        await sendTicketMail({ ...ticket, eventName: ev?.name ?? ticket.eventName }, ev?.date ?? '', mail, SITE_URL);
       } catch (e) {
         console.error('mail', (e as Error).name, (e as Error).message);
-        throw new HttpError(502, `メールを送れませんでした (${(e as Error).name})。設定画面の送信元と、SES の準備を確かめてください`);
+        throw new HttpError(502, `メールを送れませんでした (${(e as Error).name})。送信元の設定と、SES の準備を確かめてください`);
       }
       await db.markEmailed(ticket.id, now);
       return json(200, { ...ticket, emailedAt: now });
@@ -186,30 +300,7 @@ async function adminRoute(event: APIGatewayProxyEventV2WithJWTAuthorizer, sub: s
       const b = parseBody(event);
       const cur = await db.getSettings();
       const next: db.StoredSettings = { ...cur, updatedAt: now, updatedBy: sub };
-
-      if (b.mail && typeof b.mail === 'object') {
-        const m = b.mail as Record<string, unknown>;
-        const mail: MailSettings = {
-          fromName: str(m.fromName, 60),
-          fromAddress: str(m.fromAddress, 254).toLowerCase(),
-          replyTo: str(m.replyTo, 254),
-          footer: str(m.footer, 1000),
-        };
-        if (!isAddressInDomain(mail.fromAddress, MAIL_DOMAIN)) {
-          throw new HttpError(400, `送信元は @${MAIL_DOMAIN} のアドレスにしてください`);
-        }
-        if (mail.replyTo && !isEmail(mail.replyTo)) throw new HttpError(400, '返信先のメールアドレスの形が正しくありません');
-        next.mail = mail;
-      }
-
-      if (b.staffPin !== undefined) {
-        const pin = typeof b.staffPin === 'string' ? b.staffPin : '';
-        if (pin.length < STAFF_PIN_MIN || pin.length > STAFF_PIN_MAX || /\s/.test(pin)) {
-          throw new HttpError(400, `スタッフ用 PIN は空白なしの ${STAFF_PIN_MIN}〜${STAFF_PIN_MAX} 文字にしてください`);
-        }
-        Object.assign(next, hashPin(pin), { pinUpdatedAt: now });
-      }
-
+      if (b.mail !== undefined) next.mail = parseMail(b.mail, false);
       await db.putSettings(next);
       settingsCache = undefined;
       return json(200, settingsView(next));
@@ -225,38 +316,50 @@ const FAIL_WINDOW = 10 * 60_000;
 const FAIL_LIMIT = 10;
 const failures = new Map<string, number[]>();
 
-async function requireStaff(event: APIGatewayProxyEventV2): Promise<void> {
+async function requireStaff(event: APIGatewayProxyEventV2): Promise<db.StoredEvent> {
   const ip = event.requestContext.http?.sourceIp ?? 'unknown';
   const now = Date.now();
   const recent = (failures.get(ip) ?? []).filter((t) => now - t < FAIL_WINDOW);
   if (recent.length >= FAIL_LIMIT) throw new HttpError(429, 'PIN を何度も間違えたため、しばらく待ってからやり直してください');
 
-  const s = await settings();
-  if (!s.pinHash) throw new HttpError(503, 'スタッフ用 PIN がまだ設定されていません。管理画面の「設定」で決めてください');
-  if (!verifyPin(header(event, 'x-staff-pin'), s.pinHash, s.pinSalt)) {
+  const pin = header(event, 'x-staff-pin');
+  const key = pin.length >= STAFF_PIN_MIN && pin.length <= STAFF_PIN_MAX ? pinKey(pin, await secret()) : '';
+  const eventId = key ? await db.eventIdByPin(key) : null;
+  const ev = eventId ? await db.getEvent(eventId) : null;
+  if (!ev || ev.pinKey !== key) {
     failures.set(ip, [...recent, now]);
     await new Promise((r) => setTimeout(r, 500));
     throw new HttpError(401, 'PIN が違います');
   }
   failures.delete(ip);
+  if (ev.status === 'closed') throw new HttpError(403, `「${ev.name}」は終了しています`);
+  return ev;
 }
 
 async function staffRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyStructuredResultV2> {
-  await requireStaff(event);
-  if (event.routeKey === 'POST /staff/session') return json(200, { ok: true });
+  const ev = await requireStaff(event);
+  if (event.routeKey === 'POST /staff/session') {
+    return json(200, { eventId: ev.id, eventName: ev.name, eventDate: ev.date } satisfies StaffSession);
+  }
 
   const b = parseBody(event);
   const id = extractTicketId(b.ticket);
   const operator = str(b.operator, 40) || null;
-  if (!isTicketId(id)) return json(200, { result: 'invalid' } satisfies CheckinResult);
+  const found = isTicketId(id) ? await db.getTicket(id) : null;
+  if (!found) return json(200, { result: 'invalid' } satisfies CheckinResult);
+  // 別のイベントのチケットは着券しない (イベントは発行したあと変わらないので、先に読んで確かめてよい)
+  if (!belongsTo(found, ev)) {
+    const other = found.eventId ? await db.getEvent(found.eventId) : null;
+    return json(200, { result: 'wrong_event', holderName: found.holderName, eventName: other?.name ?? found.eventName } satisfies CheckinResult);
+  }
   const r = await db.checkIn(id, new Date().toISOString(), operator);
   if (r.result === 'invalid') return json(200, { result: 'invalid' } satisfies CheckinResult);
   const t = r.ticket;
-  if (r.result === 'ok') return json(200, { result: 'ok', holderName: t.holderName, eventName: t.eventName } satisfies CheckinResult);
+  if (r.result === 'ok') return json(200, { result: 'ok', holderName: t.holderName, eventName: ev.name } satisfies CheckinResult);
   return json(200, {
     result: 'already_used',
     holderName: t.holderName,
-    eventName: t.eventName,
+    eventName: ev.name,
     usedAt: t.usedAt ?? null,
     usedBy: t.usedBy ?? null,
   } satisfies CheckinResult);
@@ -268,7 +371,14 @@ async function publicRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayPro
   const id = (event.pathParameters?.id ?? '').toLowerCase();
   const t = isTicketId(id) ? await db.getTicket(id) : null;
   if (!t) throw new HttpError(404, 'チケットが見つかりません');
-  const body: PublicTicket = { eventName: t.eventName, holderName: t.holderName, status: t.status, usedAt: t.usedAt ?? null };
+  const ev = t.eventId ? await db.getEvent(t.eventId) : null;
+  const body: PublicTicket = {
+    eventName: ev?.name ?? t.eventName,
+    eventDate: ev?.date ?? '',
+    holderName: t.holderName,
+    status: t.status,
+    usedAt: t.usedAt ?? null,
+  };
   return json(200, body);
 }
 
@@ -295,6 +405,7 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
 /** テスト用 */
 export const resetForTest = () => {
   settingsCache = undefined;
+  secretCache = undefined;
   failures.clear();
   nameCache.clear();
 };

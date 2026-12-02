@@ -56,3 +56,14 @@ export function formatJst(iso: string | null | undefined): string {
     minute: '2-digit',
   }).format(d);
 }
+
+const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'];
+
+/** 開催日 YYYY-MM-DD → 2026年12月3日(木)。形が違えばそのまま返す */
+export function formatDate(ymd: string): string {
+  const m = ymd.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return ymd;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const wd = WEEKDAYS[new Date(Date.UTC(y, mo - 1, d)).getUTCDay()];
+  return `${y}年${mo}月${d}日(${wd})`;
+}

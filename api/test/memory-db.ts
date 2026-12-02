@@ -10,16 +10,37 @@ export const sentMails: Record<string, unknown>[] = [];
 const key = (k: { PK: unknown; SK: unknown }) => `${k.PK}|${k.SK}`;
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
+
+/** このアプリで使う Put の条件だけを扱う */
+function putAllowed(put: any): boolean {
+  const cond = String(put.ConditionExpression ?? '');
+  const cur = store.get(key(put.Item));
+  if (cond === 'attribute_not_exists(PK)') return !cur;
+  if (cond === 'attribute_exists(PK)') return !!cur;
+  if (cond === 'attribute_not_exists(PK) OR eventId = :ev') return !cur || cur.eventId === put.ExpressionAttributeValues[':ev'];
+  if (cond) throw new Error(`未対応の条件: ${cond}`);
+  return true;
+}
 (DynamoDBDocumentClient.prototype as any).send = async function (cmd: { constructor: { name: string }; input: any }) {
   const i = cmd.input;
   switch (cmd.constructor.name) {
     case 'GetCommand':
       return { Item: structuredClone(store.get(key(i.Key))) };
     case 'PutCommand': {
-      if (i.ConditionExpression?.includes('attribute_not_exists') && store.has(key(i.Item))) {
-        throw new ConditionalCheckFailedException({ message: 'condition', $metadata: {} });
-      }
+      if (!putAllowed(i)) throw new ConditionalCheckFailedException({ message: 'condition', $metadata: {} });
       store.set(key(i.Item), structuredClone(i.Item));
+      return {};
+    }
+    case 'TransactWriteCommand': {
+      // 全部の条件を先に確かめてから、まとめて書く
+      const reasons = i.TransactItems.map((t: any) => ({ Code: !t.Put || putAllowed(t.Put) ? 'None' : 'ConditionalCheckFailed' }));
+      if (reasons.some((r: { Code: string }) => r.Code !== 'None')) {
+        throw Object.assign(new Error('Transaction cancelled'), { name: 'TransactionCanceledException', CancellationReasons: reasons });
+      }
+      for (const t of i.TransactItems) {
+        if (t.Put) store.set(key(t.Put.Item), structuredClone(t.Put.Item));
+        if (t.Delete) store.delete(key(t.Delete.Key));
+      }
       return {};
     }
     case 'UpdateCommand': {

@@ -2,7 +2,7 @@
 import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import QRCode from 'qrcode';
-import { formatJst } from '../../../api/src/logic';
+import { formatDate, formatJst } from '../../../api/src/logic';
 import type { PublicTicket } from '../../../api/src/types';
 import { loadConfig, ticketUrl } from '../shared/config';
 import { HttpError, request } from '../shared/http';
@@ -61,6 +61,7 @@ function TicketPage() {
       <div className="stub-top">
         <div className="eyebrow">E-Ticket</div>
         <h1 className="event-name">{ticket.eventName}</h1>
+        {ticket.eventDate && <p className="event-date">{formatDate(ticket.eventDate)}</p>}
         <div className="field">
           <div className="k">お名前</div>
           <div className="v">{ticket.holderName} 様</div>

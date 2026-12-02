@@ -5,20 +5,17 @@ import type { Shared } from './App';
 import { copyText } from './util';
 
 export function ListPage(p: Shared) {
-  const [event, setEvent] = useState('');
   const [query, setQuery] = useState('');
   const [status, setStatus] = useState<'' | 'unused' | 'used'>('');
 
-  const events = useMemo(() => [...new Set((p.tickets ?? []).map((t) => t.eventName))].sort(), [p.tickets]);
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
     return (p.tickets ?? []).filter(
       (t) =>
-        (!event || t.eventName === event) &&
         (!status || t.status === status) &&
         (!q || `${t.holderName} ${t.email} ${t.notes}`.toLowerCase().includes(q)),
     );
-  }, [p.tickets, event, query, status]);
+  }, [p.tickets, query, status]);
   const used = rows.filter((t) => t.status === 'used').length;
 
   return (
@@ -31,14 +28,6 @@ export function ListPage(p: Shared) {
       </div>
 
       <div className="filters">
-        <select className="input" value={event} onChange={(e) => setEvent(e.target.value)} aria-label="イベント">
-          <option value="">すべてのイベント</option>
-          {events.map((e) => (
-            <option key={e} value={e}>
-              {e}
-            </option>
-          ))}
-        </select>
         <select className="input" value={status} onChange={(e) => setStatus(e.target.value as typeof status)} aria-label="状態">
           <option value="">すべての状態</option>
           <option value="unused">未使用</option>
@@ -64,13 +53,19 @@ export function ListPage(p: Shared) {
       {!p.tickets ? (
         <p className="muted">読み込み中…</p>
       ) : !rows.length ? (
-        <p className="muted">{p.tickets.length ? '条件に合うチケットはありません' : 'まだチケットを発行していません'}</p>
+        <p className="muted">
+          {p.tickets.length ? '条件に合うチケットはありません' : 'このイベントのチケットはまだ発行していません。'}
+          {!p.tickets.length && (
+            <button className="link-button" onClick={() => p.go('issue')}>
+              発行する
+            </button>
+          )}
+        </p>
       ) : (
         <div className="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>イベント</th>
                 <th>氏名</th>
                 <th>状態</th>
                 <th>発行</th>
@@ -82,11 +77,8 @@ export function ListPage(p: Shared) {
               {rows.map((t) => (
                 <tr key={t.id}>
                   <td>
-                    {t.eventName}
-                    {t.notes && <div className="sub">{t.notes}</div>}
-                  </td>
-                  <td>
                     {t.holderName}
+                    {t.notes && <div className="sub">{t.notes}</div>}
                     {t.email && (
                       <div className="sub">
                         {t.email}

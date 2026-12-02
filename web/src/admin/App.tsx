@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Ticket } from '../../../api/src/types';
+import { formatDate } from '../../../api/src/logic';
+import type { EventItem, SettingsView, Ticket } from '../../../api/src/types';
 import { APP_ID, getConfig, loadConfig } from '../shared/config';
 import { initLog, logError, logView } from '../shared/wakalabo-log';
 import { getAccessToken, handleRedirect, isLoggedIn, login, logout } from '../shared/wsso-client';
 import { api, AuthError } from './api';
+import { EventSettingsPage } from './EventSettingsPage';
+import { EventsPage } from './EventsPage';
 import { IssuePage } from './IssuePage';
 import { ListPage } from './ListPage';
 import { SettingsPage } from './SettingsPage';
@@ -39,7 +42,7 @@ export function App() {
       <div className="center login">
         <img src="/icon.svg" alt="" width={64} height={64} />
         <h1>W-ticket</h1>
-        <p className="muted small">チケットの発行と管理。管理者は W-SSO でログインしてください。</p>
+        <p className="muted small">イベントごとのチケットの発行と管理。管理者は W-SSO でログインしてください。</p>
         <button className="btn btn-primary" style={{ width: '100%', maxWidth: 320 }} onClick={() => login()}>
           W-SSO でログイン
         </button>
@@ -52,31 +55,57 @@ export function App() {
   return <Main onAuthError={() => setPhase({ name: 'login' })} />;
 }
 
+/** イベントの中の画面 */
 export type Tab = 'issue' | 'list' | 'settings';
 const TABS: { id: Tab; label: string }[] = [
   { id: 'issue', label: '発行' },
   { id: 'list', label: '発行済み一覧' },
-  { id: 'settings', label: '設定' },
+  { id: 'settings', label: 'イベントの設定' },
 ];
 
-export interface Shared {
+/** 画面の場所。URL (?event=<id>&tab=issue / ?page=settings) と合わせる */
+type Route = { page: 'events' } | { page: 'settings' } | { page: 'event'; id: string; tab: Tab };
+
+function readRoute(): Route {
+  const q = new URLSearchParams(location.search);
+  const id = q.get('event');
+  if (id) {
+    const tab = q.get('tab');
+    return { page: 'event', id, tab: TABS.some((t) => t.id === tab) ? (tab as Tab) : 'issue' };
+  }
+  return q.get('page') === 'settings' ? { page: 'settings' } : { page: 'events' };
+}
+
+function routeUrl(r: Route): string {
+  if (r.page === 'event') return `/?event=${encodeURIComponent(r.id)}${r.tab === 'issue' ? '' : `&tab=${r.tab}`}`;
+  return r.page === 'settings' ? '/?page=settings' : '/';
+}
+
+/** どの画面でも使うもの */
+export interface Common {
+  toast: (text: string, error?: boolean) => void;
+  handleError: (e: unknown) => void;
+  /** アプリ共通の設定 (メールの既定の送信元・メールが使えるか) */
+  defaults: SettingsView | null;
+}
+
+/** イベントの中の画面で使うもの */
+export interface Shared extends Common {
+  event: EventItem;
+  /** イベントを保存したあと、一覧の表示も変える */
+  onEventSaved: (e: EventItem) => void;
   tickets: Ticket[] | null;
   reload: () => Promise<void>;
   /** 発行・メール送信のあと、一覧を待たずに 1 件だけ差し替える */
   upsert: (t: Ticket) => void;
-  toast: (text: string, error?: boolean) => void;
-  handleError: (e: unknown) => void;
   go: (tab: Tab) => void;
   mailEnabled: boolean;
 }
 
 function Main({ onAuthError }: { onAuthError: () => void }) {
-  const [tab, setTab] = useState<Tab>(() => {
-    const t = new URLSearchParams(location.search).get('tab');
-    return TABS.some((x) => x.id === t) ? (t as Tab) : 'issue';
-  });
-  const [tickets, setTickets] = useState<Ticket[] | null>(null);
-  const [mailEnabled, setMailEnabled] = useState(false);
+  const [route, setRoute] = useState<Route>(readRoute);
+  const [events, setEvents] = useState<EventItem[] | null>(null);
+  const [defaults, setDefaults] = useState<SettingsView | null>(null);
   const [toastMsg, setToastMsg] = useState<{ text: string; error: boolean } | null>(null);
   const timer = useRef<number | undefined>(undefined);
 
@@ -98,9 +127,9 @@ function Main({ onAuthError }: { onAuthError: () => void }) {
     [onAuthError, toast],
   );
 
-  const reload = useCallback(async () => {
+  const reloadEvents = useCallback(async () => {
     try {
-      setTickets(await api.tickets());
+      setEvents(await api.events());
     } catch (e) {
       handleError(e);
     }
@@ -108,31 +137,53 @@ function Main({ onAuthError }: { onAuthError: () => void }) {
 
   useEffect(() => {
     initLog({ url: getConfig().logUrl, app: APP_ID, getToken: getAccessToken });
-    void reload();
-    api.settings().then((s) => setMailEnabled(s.mailEnabled), handleError);
-  }, [reload, handleError]);
+    void reloadEvents();
+    api.settings().then(setDefaults, handleError);
+  }, [reloadEvents, handleError]);
 
-  useEffect(() => logView(tab), [tab]);
-
-  const upsert = useCallback((t: Ticket) => {
-    setTickets((cur) => (cur ? [t, ...cur.filter((x) => x.id !== t.id)].sort((a, b) => b.issuedAt.localeCompare(a.issuedAt)) : cur));
+  useEffect(() => {
+    const onPop = () => setRoute(readRoute());
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
   }, []);
 
-  const shared: Shared = { tickets, reload, upsert, toast, handleError, go: setTab, mailEnabled };
+  const navigate = useCallback((r: Route) => {
+    history.pushState(null, '', routeUrl(r));
+    setRoute(r);
+    window.scrollTo(0, 0);
+  }, []);
+
+  useEffect(() => logView(route.page === 'event' ? `event-${route.tab}` : route.page), [route]);
+
+  const upsertEvent = useCallback((e: EventItem) => {
+    setEvents((cur) => (cur ? [e, ...cur.filter((x) => x.id !== e.id)].sort((a, b) => b.createdAt.localeCompare(a.createdAt)) : [e]));
+  }, []);
+
+  const common: Common = { toast, handleError, defaults };
+  const current = route.page === 'event' ? events?.find((e) => e.id === route.id) : undefined;
 
   return (
     <>
       <header className="topbar">
         <div className="topbar-inner">
           <div className="topbar-row">
-            <div className="brand">
+            <a
+              className="brand"
+              href="/"
+              onClick={(e) => {
+                e.preventDefault();
+                navigate({ page: 'events' });
+              }}
+            >
               <img src="/icon.svg" alt="" width={28} height={28} />
               W-ticket
-            </div>
+            </a>
             <div className="who">
-              <a className="btn btn-small" href="/scan.html" target="_blank" rel="noopener">
-                スキャナー
-              </a>
+              {route.page !== 'settings' && (
+                <button className="btn btn-small btn-ghost" onClick={() => navigate({ page: 'settings' })}>
+                  共通設定
+                </button>
+              )}
               {!getConfig().mock && (
                 <button className="btn btn-small btn-ghost" onClick={() => logout()}>
                   ログアウト
@@ -140,19 +191,67 @@ function Main({ onAuthError }: { onAuthError: () => void }) {
               )}
             </div>
           </div>
-          <nav className="tabs" aria-label="画面">
-            {TABS.map((t) => (
-              <button key={t.id} className={tab === t.id ? 'active' : ''} aria-current={tab === t.id ? 'page' : undefined} onClick={() => setTab(t.id)}>
-                {t.label}
-              </button>
-            ))}
-          </nav>
+          {route.page === 'event' && current && (
+            <>
+              <div className="event-bar">
+                <button className="link-button" onClick={() => navigate({ page: 'events' })}>
+                  ← イベント一覧
+                </button>
+                <div className="event-bar-title">
+                  <strong>{current.name}</strong>
+                  {current.date && <span className="muted small"> {formatDate(current.date)}</span>}
+                  {current.status === 'closed' && <span className="badge badge-closed">終了</span>}
+                </div>
+              </div>
+              <nav className="tabs" aria-label="イベントの画面">
+                {TABS.map((t) => (
+                  <button
+                    key={t.id}
+                    className={route.tab === t.id ? 'active' : ''}
+                    aria-current={route.tab === t.id ? 'page' : undefined}
+                    onClick={() => navigate({ page: 'event', id: current.id, tab: t.id })}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </nav>
+            </>
+          )}
         </div>
       </header>
       <main className="main">
-        {tab === 'issue' && <IssuePage {...shared} />}
-        {tab === 'list' && <ListPage {...shared} />}
-        {tab === 'settings' && <SettingsPage {...shared} onSaved={(s) => setMailEnabled(s.mailEnabled)} />}
+        {route.page === 'events' && (
+          <EventsPage
+            {...common}
+            events={events}
+            reload={reloadEvents}
+            open={(id, tab = 'issue') => navigate({ page: 'event', id, tab })}
+            onCreated={upsertEvent}
+          />
+        )}
+        {route.page === 'settings' && (
+          <SettingsPage {...common} onSaved={setDefaults} back={() => navigate({ page: 'events' })} />
+        )}
+        {route.page === 'event' &&
+          (!events ? (
+            <p className="muted">読み込み中…</p>
+          ) : !current ? (
+            <div className="card">
+              <p>イベントが見つかりません。</p>
+              <button className="btn" onClick={() => navigate({ page: 'events' })}>
+                イベント一覧へ
+              </button>
+            </div>
+          ) : (
+            <EventConsole
+              key={current.id}
+              {...common}
+              event={current}
+              tab={route.tab}
+              go={(tab) => navigate({ page: 'event', id: current.id, tab })}
+              onEventSaved={upsertEvent}
+            />
+          ))}
       </main>
       {toastMsg && (
         <div className={`toast${toastMsg.error ? ' toast-error' : ''}`} role="status">
@@ -161,4 +260,44 @@ function Main({ onAuthError }: { onAuthError: () => void }) {
       )}
     </>
   );
+}
+
+/** 1 つのイベントの管理画面 (発行・一覧・設定) */
+function EventConsole(
+  p: Common & { event: EventItem; tab: Tab; go: (tab: Tab) => void; onEventSaved: (e: EventItem) => void },
+) {
+  const [tickets, setTickets] = useState<Ticket[] | null>(null);
+  const { event, handleError, onEventSaved } = p;
+
+  const reload = useCallback(async () => {
+    try {
+      setTickets(await api.tickets(event.id));
+    } catch (e) {
+      handleError(e);
+    }
+  }, [event.id, handleError]);
+
+  // イベント一覧の枚数も合わせる
+  useEffect(() => {
+    if (!tickets) return;
+    const used = tickets.filter((t) => t.status === 'used').length;
+    if (tickets.length !== event.ticketCount || used !== event.usedCount) {
+      onEventSaved({ ...event, ticketCount: tickets.length, usedCount: used });
+    }
+  }, [tickets, event, onEventSaved]);
+
+  useEffect(() => {
+    void reload();
+    // イベントを開いたとき・タブを変えたときに最新にする
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [event.id, p.tab]);
+
+  const upsert = useCallback((t: Ticket) => {
+    setTickets((cur) => [t, ...(cur ?? []).filter((x) => x.id !== t.id)].sort((a, b) => b.issuedAt.localeCompare(a.issuedAt)));
+  }, []);
+
+  const shared: Shared = { ...p, tickets, reload, upsert, mailEnabled: p.defaults?.mailEnabled ?? false };
+  if (p.tab === 'list') return <ListPage {...shared} />;
+  if (p.tab === 'settings') return <EventSettingsPage {...shared} />;
+  return <IssuePage {...shared} />;
 }

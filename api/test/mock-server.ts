@@ -25,8 +25,11 @@ const { handler } = await import('../src/handler.js');
 const { sentMails } = await import('./memory-db.js');
 
 const ROUTES: [string, RegExp][] = [
-  ['GET /tickets', /^\/tickets$/],
-  ['POST /tickets', /^\/tickets$/],
+  ['GET /events', /^\/events$/],
+  ['POST /events', /^\/events$/],
+  ['PUT /events/{id}', /^\/events\/([^/]+)$/],
+  ['GET /events/{id}/tickets', /^\/events\/([^/]+)\/tickets$/],
+  ['POST /events/{id}/tickets', /^\/events\/([^/]+)\/tickets$/],
   ['POST /tickets/{id}/email', /^\/tickets\/([^/]+)\/email$/],
   ['GET /settings', /^\/settings$/],
   ['PUT /settings', /^\/settings$/],

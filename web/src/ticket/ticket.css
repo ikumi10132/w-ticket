@@ -27,6 +27,7 @@ html, body { margin: 0; }
 .stub-top { padding: 26px 26px 18px; }
 .eyebrow { font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--gold); font-weight: 700; }
 .event-name { font-size: 24px; color: var(--ink); margin: 6px 0 18px; line-height: 1.35; }
+.event-date { margin: -12px 0 18px; font-weight: 700; color: var(--ink); }
 .field { margin-bottom: 12px; }
 .field .k { font-size: 12px; color: var(--muted); }
 .field .v { font-size: 17px; font-weight: 700; color: var(--ink); margin-top: 2px; }

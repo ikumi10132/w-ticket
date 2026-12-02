@@ -1,6 +1,6 @@
 // チケットの URL をメールで送る (Amazon SES)。送信元は設定画面で決めた wakalabo.net のアドレス
 import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2';
-import { formatJst, ticketUrl } from './logic.js';
+import { formatDate, formatJst, ticketUrl } from './logic.js';
 import type { MailSettings, Ticket } from './types.js';
 
 const ses = new SESv2Client({});
@@ -18,11 +18,13 @@ export function fromHeader(mail: MailSettings): string {
   return name ? `${name} <${mail.fromAddress}>` : mail.fromAddress;
 }
 
-export function ticketMail(t: Ticket, mail: MailSettings, siteUrl: string): { subject: string; body: string } {
+/** eventDate は YYYY-MM-DD か空 */
+export function ticketMail(t: Ticket, eventDate: string, mail: MailSettings, siteUrl: string): { subject: string; body: string } {
   const lines = [
     `${t.holderName} 様`,
     '',
     `${t.eventName} の入場チケットを発行しました。`,
+    ...(eventDate ? [`開催日: ${formatDate(eventDate)}`] : []),
     '当日は下記の URL を開き、会場の受付で QR コードをご提示ください。',
     '',
     ticketUrl(siteUrl, t.id),
@@ -34,8 +36,8 @@ export function ticketMail(t: Ticket, mail: MailSettings, siteUrl: string): { su
   return { subject: `【${t.eventName}】入場チケットのご案内`, body: lines.join('\n') };
 }
 
-export async function sendTicketMail(t: Ticket, mail: MailSettings, siteUrl: string): Promise<void> {
-  const { subject, body } = ticketMail(t, mail, siteUrl);
+export async function sendTicketMail(t: Ticket, eventDate: string, mail: MailSettings, siteUrl: string): Promise<void> {
+  const { subject, body } = ticketMail(t, eventDate, mail, siteUrl);
   await ses.send(
     new SendEmailCommand({
       FromEmailAddress: fromHeader(mail),
