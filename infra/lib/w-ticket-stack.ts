@@ -51,6 +51,11 @@ export interface WTicketStackProps extends cdk.StackProps {
   mail: boolean;
   /** 送信元に使えるドメイン (wakalabo.net) */
   mailDomain: string;
+  /**
+   * MAIL FROM (エンベロープの差出人) に使うサブドメイン (例 ses → ses.wakalabo.net)。
+   * 空なら amazonses.com のまま。wakalabo.net に揃えると SPF も DMARC に合い、迷惑メールに入りにくくなる
+   */
+  mailFromSubdomain?: string;
 }
 
 export class WTicketStack extends cdk.Stack {
@@ -122,10 +127,15 @@ export class WTicketStack extends cdk.Stack {
 
     // ---------- メール (Amazon SES) ----------
     // wakalabo.net のドメイン認証 (DKIM)。表示される 3 つの CNAME をお名前.com に登録する (README)
+    // MAIL FROM を ses.wakalabo.net にする。その MX と TXT もお名前.com に登録する。
+    // 登録するまで (MX が見つからない間) は、送れなくならないように amazonses.com のまま送る
     let mailIdentity: ses.EmailIdentity | undefined;
+    const mailFromDomain = props.mailFromSubdomain ? `${props.mailFromSubdomain}.${props.mailDomain}` : undefined;
     if (props.mail) {
       mailIdentity = new ses.EmailIdentity(this, 'MailDomain', {
         identity: ses.Identity.domain(props.mailDomain),
+        mailFromDomain,
+        mailFromBehaviorOnMxFailure: ses.MailFromBehaviorOnMxFailure.USE_DEFAULT_VALUE,
       });
     }
 
@@ -237,6 +247,17 @@ export class WTicketStack extends cdk.Stack {
       records.forEach(([name, value], i) =>
         new cdk.CfnOutput(this, `MailDkim${i + 1}`, { value: cdk.Fn.join(' → ', [name!, value!]), description: `お名前.com に登録する CNAME ${i + 1}` }),
       );
+      if (mailFromDomain) {
+        // お名前.com に登録する MAIL FROM の MX と TXT
+        new cdk.CfnOutput(this, 'MailFromMx', {
+          value: `${mailFromDomain} → 10 feedback-smtp.${cdk.Aws.REGION}.amazonses.com`,
+          description: 'お名前.com に登録する MX (優先度 10)',
+        });
+        new cdk.CfnOutput(this, 'MailFromSpf', {
+          value: `${mailFromDomain} → v=spf1 include:amazonses.com ~all`,
+          description: 'お名前.com に登録する TXT',
+        });
+      }
     }
   }
 }

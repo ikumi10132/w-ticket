@@ -3,6 +3,7 @@
   "context": {
     "mail": true,
     "mailDomain": "wakalabo.net",
+    "mailFromSubdomain": "ses",
     "domainName": "w-ticket.wakalabo.net",
     "certificateArn": "arn:aws:acm:us-east-1:812114845293:certificate/ecf00911-ef9c-4f8a-8dea-6751f7688cf1"
   }

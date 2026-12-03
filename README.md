@@ -124,7 +124,16 @@ wakalabo-apps をデプロイすると、グループ `app-w-ticket` が作ら�
    `verified` が `true` になれば送れます
 3. SES は最初「サンドボックス」で、認証済みのアドレスにしか送れません。参加者に送るには、SES コンソールの **アカウントダッシュボード → 本番アクセスをリクエスト** から申請します (用途: イベントの入場チケットの送付、1 日の送信数の目安など)
    - 申請が通るまでの確認用に、自分のアドレスを SES コンソールの「ID の作成 → E メールアドレス」で認証しておくと、そこには送れます
-4. 迷惑メールに入りにくくするため、お名前.com で wakalabo.net に DMARC (`_dmarc` の TXT `v=DMARC1; p=none;`) があるか確かめておくと安心です
+4. 迷惑メールに入りにくくするため、MAIL FROM (エンベロープの差出人) を `ses.wakalabo.net` にしています (cdk.json の `mailFromSubdomain`)。
+   デプロイの最後に出る `WTicket.MailFromMx` と `WTicket.MailFromSpf` を、お名前.com に登録します
+   - ホスト名 `ses`、種類 **MX**、優先度 `10`、値 `feedback-smtp.ap-southeast-2.amazonses.com`
+   - ホスト名 `ses`、種類 **TXT**、値 `v=spf1 include:amazonses.com ~all`
+   - wakalabo.net そのものの SPF・MX (Microsoft 365) は変えません。登録するまでは amazonses.com のまま送ります
+   ```bash
+   aws sesv2 get-email-identity --email-identity wakalabo.net --query 'MailFromAttributes'
+   ```
+   `MailFromDomainStatus` が `SUCCESS` になれば使われています
+5. wakalabo.net に DMARC (`_dmarc` の TXT `v=DMARC1; p=none`) があることも確かめておきます (登録済み)
 
 ## ローカルで動かす (AWS なし)
 

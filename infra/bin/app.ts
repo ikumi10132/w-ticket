@@ -19,6 +19,8 @@ const stack = new WTicketStack(app, 'WTicket', {
   mail: bool(ctx('mail')),
   // 送信元に使えるドメイン。設定画面ではこのドメインのアドレスだけを選べる
   mailDomain: (ctx('mailDomain') as string | undefined) || 'wakalabo.net',
+  // MAIL FROM に使うサブドメイン (ses → ses.wakalabo.net)。空にすると amazonses.com のまま
+  mailFromSubdomain: (ctx('mailFromSubdomain') as string | undefined) || undefined,
 });
 
 // アプリごとの利用料を出すための目印。ダッシュボード (apps.wakalabo.net) が Cost Explorer でこのタグごとに集計する
