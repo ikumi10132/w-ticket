@@ -196,3 +196,15 @@ td .sub { font-size: 12px; color: var(--muted); }
 
 .steps { margin: 0; padding-left: 1.4em; font-size: 14px; }
 .steps li + li { margin-top: 4px; }
+
+/* ---- 予約の回 ---- */
+.card-subtitle { font-size: 15px; font-weight: 700; margin: 0 0 8px; }
+.slot-add { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: flex-end; }
+.slot-add .field { flex: 1 1 140px; }
+.slot-add .btn { margin-bottom: 2px; }
+.slot-table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 14px; }
+.slot-table th { text-align: left; font-weight: 500; font-size: 12px; color: var(--muted, #666); padding: 4px 6px; }
+.slot-table td { padding: 4px 6px; border-top: 1px solid rgba(0, 0, 0, 0.08); }
+.slot-table .input { min-height: 38px; padding: 6px 8px; min-width: 0; }
+.slot-table td:nth-child(3) .input { width: 80px; }
+.slot-table .num { text-align: right; font-variant-numeric: tabular-nums; }

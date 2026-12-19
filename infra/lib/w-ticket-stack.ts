@@ -204,8 +204,9 @@ export class WTicketStack extends cdk.Stack {
     api.addRoutes({ path: '/staff/tickets', methods: [POST], integration, authorizer: none });
     api.addRoutes({ path: '/staff/undo', methods: [POST], integration, authorizer: none });
     api.addRoutes({ path: '/public/tickets/{id}', methods: [GET], integration, authorizer: none });
-    // 申し込み (参加者が自分でチケットを取る)。定員まで・送り元ごとに 10 分 5 枚まで
-    api.addRoutes({ path: '/public/apply/{id}', methods: [GET, POST], integration, authorizer: none });
+    // 予約 (参加者が回と枚数を選んでチケットを取る)。回の定員まで・送り元ごとに 10 分 5 回まで
+    api.addRoutes({ path: '/public/booking/{id}', methods: [GET, POST], integration, authorizer: none });
+    api.addRoutes({ path: '/public/orders/{id}', methods: [GET], integration, authorizer: none });
 
     const stage = api.defaultStage?.node.defaultChild as apigw.CfnStage;
     // 総当たり・連打を防ぐ (入場ゲートで数台が同時に読んでも足りる量)

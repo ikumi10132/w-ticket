@@ -2,7 +2,7 @@
 // スキャン画面の左右のはしを同時に長押しすると開く (画面にボタンは出さない)。
 // 見られるのは PIN のイベントのチケットの氏名と状態だけ (メールアドレス・メモは API が返さない)
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { formatJst } from '../../../api/src/logic';
+import { formatJst, formatSlot } from '../../../api/src/logic';
 import type { CheckinResult, StaffSession, StaffTicket, StaffTickets } from '../../../api/src/types';
 import { HttpError, request } from '../shared/http';
 
@@ -22,6 +22,7 @@ export function StaffPanel({ event, pin, operator, onClose, onPinRejected }: Pro
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'unused' | 'used'>('all');
+  const [slot, setSlot] = useState('');
   const [busyId, setBusyId] = useState('');
 
   const headers = useMemo(() => ({ 'X-Staff-Pin': pin }), [pin]);
@@ -75,17 +76,22 @@ export function StaffPanel({ event, pin, operator, onClose, onPinRejected }: Pro
     }
   }
 
+  const slotKey = (t: StaffTicket) => (t.slotDate ? `${t.slotDate} ${t.slotTime ?? ''}` : '');
+  // 予約の回 (日時の順)。回があるときだけ絞り込みを出す
+  const slots = useMemo(() => [...new Set((data?.tickets ?? []).map(slotKey).filter(Boolean))].sort(), [data]);
+  const inSlot = useMemo(() => (data?.tickets ?? []).filter((t) => !slot || slotKey(t) === slot), [data, slot]);
+
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const list = (data?.tickets ?? []).filter((t) => (filter === 'all' || t.status === filter) && (!q || t.holderName.toLowerCase().includes(q)));
+    const list = inSlot.filter((t) => (filter === 'all' || t.status === filter) && (!q || t.holderName.toLowerCase().includes(q)));
     // 入場済みは新しく入った順、未入場は名前の順
     return list.sort((a, b) =>
       a.status !== b.status ? (a.status === 'used' ? -1 : 1) : a.status === 'used' ? (b.usedAt ?? '').localeCompare(a.usedAt ?? '') : a.holderName.localeCompare(b.holderName, 'ja'),
     );
-  }, [data, query, filter]);
+  }, [inSlot, query, filter]);
 
-  const total = data?.total ?? 0;
-  const used = data?.used ?? 0;
+  const total = slot ? inSlot.length : (data?.total ?? 0);
+  const used = slot ? inSlot.filter((t) => t.status === 'used').length : (data?.used ?? 0);
   const pct = total ? Math.round((used / total) * 100) : 0;
 
   return (
@@ -122,6 +128,16 @@ export function StaffPanel({ event, pin, operator, onClose, onPinRejected }: Pro
       </div>
 
       <div className="panel-filters">
+        {slots.length > 0 && (
+          <select className="panel-search" value={slot} onChange={(e) => setSlot(e.target.value)} aria-label="回で絞り込む">
+            <option value="">すべての回</option>
+            {slots.map((k) => (
+              <option key={k} value={k}>
+                {formatSlot(k.slice(0, 10), k.slice(11))}
+              </option>
+            ))}
+          </select>
+        )}
         <input className="panel-search" type="search" placeholder="名前で探す" value={query} onChange={(e) => setQuery(e.target.value)} />
         <div className="seg">
           {(['all', 'unused', 'used'] as const).map((f) => (
@@ -145,9 +161,12 @@ export function StaffPanel({ event, pin, operator, onClose, onPinRejected }: Pro
             <div className="grow">
               <div className="row-name">
                 {t.holderName}
-                {t.source === 'apply' && <span className="tag">申込</span>}
+                {t.source === 'booking' && <span className="tag">予約{t.quantity && t.quantity > 1 ? ` ${t.seq}/${t.quantity}` : ''}</span>}
               </div>
-              <div className="row-sub">{t.status === 'used' ? `${formatJst(t.usedAt)}${t.usedBy ? ` ・ ${t.usedBy}` : ''}` : '未入場'}</div>
+              <div className="row-sub">
+                {t.slotDate && !slot && `${formatSlot(t.slotDate, t.slotTime ?? '')} ・ `}
+                {t.status === 'used' ? `${formatJst(t.usedAt)}${t.usedBy ? ` ・ ${t.usedBy}` : ''}` : '未入場'}
+              </div>
             </div>
             {t.status === 'used' ? (
               <button className="row-btn danger" disabled={busyId === t.id} onClick={() => void undo(t)}>

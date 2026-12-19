@@ -33,22 +33,43 @@ export interface EventItem {
   /** 発行した枚数・入場した枚数 */
   ticketCount: number;
   usedCount: number;
-  /** 申し込み (参加者が自分でチケットを取る)。apply.html?event=<id> */
-  apply: ApplySettings;
-  /** 申し込みで取られた枚数 (定員の確認に使う数) */
-  appliedCount: number;
+  /** 予約 (参加者が予約ページで日時と枚数を選んでチケットを取る)。reserve.html?event=<id> */
+  booking: BookingSettings;
+  /** 予約で取られた枚数 */
+  bookedCount: number;
 }
 
-/** 申し込みの設定 */
-export interface ApplySettings {
-  /** 受け付けるか */
-  open: boolean;
-  /** 定員 (1〜APPLY_CAPACITY_MAX)。この枚数まで申し込める */
+/** 予約の回 (日時と定員) */
+export interface Slot {
+  /** 英数字 1〜16 文字 */
+  id: string;
+  /** YYYY-MM-DD */
+  date: string;
+  /** HH:MM */
+  time: string;
+  /** 1〜SLOT_CAPACITY_MAX */
   capacity: number;
+}
+
+/** 管理画面に見せる回 (予約された枚数つき) */
+export interface SlotView extends Slot {
+  booked: number;
+}
+
+/** 予約の設定 */
+export interface BookingSettings {
+  open: boolean;
+  /** 予約ページの紹介文 */
+  description: string;
+  /** 会場 */
+  venue: string;
+  /** 1 回の予約で取れる枚数 (1〜ORDER_MAX) */
+  maxPerOrder: number;
   /** 合言葉があるか (合言葉そのものは返さない) */
   hasPass: boolean;
-  /** メールアドレスを入れてもらうか (必須にする) */
+  /** メールアドレスを必須にする */
   askEmail: boolean;
+  slots: SlotView[];
 }
 
 export interface EventInput {
@@ -58,8 +79,8 @@ export interface EventInput {
   mail?: Partial<MailSettings>;
   /** 新しいスタッフ用 PIN (変えるときだけ送る) */
   staffPin?: string;
-  /** 申し込みの設定。pass は変えるときだけ送る ('' で合言葉なし) */
-  apply?: { open?: boolean; capacity?: number; askEmail?: boolean; pass?: string };
+  /** 予約の設定。pass は変えるときだけ送る ('' で合言葉なし)。slots は全部を送る (置き換える) */
+  booking?: { open?: boolean; description?: string; venue?: string; maxPerOrder?: number; askEmail?: boolean; pass?: string; slots?: Slot[] };
 }
 
 /** 管理者が見るチケット */
@@ -82,8 +103,17 @@ export interface Ticket {
   usedBy: string | null;
   /** 最後にメールで送った日時 */
   emailedAt: string | null;
-  /** apply = 参加者が申し込みページから取ったもの (古いチケットには無い = 管理者が発行) */
-  source?: 'admin' | 'apply';
+  /** booking = 参加者が予約ページから取ったもの (古いチケットには無い = 管理者が発行) */
+  source?: 'admin' | 'booking';
+  /** 予約の回 (予約で取ったチケットだけ) */
+  slotId?: string;
+  slotDate?: string;
+  slotTime?: string;
+  /** 予約 (1 回の予約で取った何枚かをまとめる)。予約番号は orderId の先頭 8 文字 */
+  orderId?: string;
+  /** 予約の中の何枚目か / 何枚か */
+  seq?: number;
+  quantity?: number;
 }
 
 /** POST /events/{id}/tickets */
@@ -100,27 +130,58 @@ export interface PublicTicket {
   holderName: string;
   status: TicketStatus;
   usedAt: string | null;
+  /** 予約で取ったチケットだけ */
+  slotDate?: string;
+  slotTime?: string;
+  venue?: string;
+  seq?: number;
+  quantity?: number;
 }
 
-/** 申し込みページに見せるイベント */
-export interface PublicApply {
+/** 予約ページに見せる回 */
+export interface PublicSlot {
+  id: string;
+  date: string;
+  time: string;
+  capacity: number;
+  remaining: number;
+}
+
+/** 予約ページに見せるイベント */
+export interface PublicBooking {
   eventName: string;
   eventDate: string;
-  /** 受け付けているか (イベントが終了・申し込みを止めた・満員なら false) */
+  venue: string;
+  description: string;
+  /** 受け付けているか (イベントが終了・予約を止めたら false) */
   open: boolean;
-  /** 満員 */
-  full: boolean;
-  /** 残りの枚数 */
-  remaining: number;
   needPass: boolean;
   askEmail: boolean;
+  maxPerOrder: number;
+  /** これから始まる回だけ (日時の順) */
+  slots: PublicSlot[];
 }
 
-/** POST /public/apply/{id} */
-export interface ApplyInput {
+/** POST /public/booking/{id} */
+export interface BookingInput {
+  slotId: string;
+  quantity: number;
   holderName: string;
   email?: string;
   pass?: string;
+}
+
+/** 予約の内容 (予約した人だけが知っている URL で見る) */
+export interface PublicOrder {
+  orderNo: string;
+  eventName: string;
+  venue: string;
+  slotDate: string;
+  slotTime: string;
+  holderName: string;
+  quantity: number;
+  createdAt: string;
+  tickets: { id: string; seq: number; status: TicketStatus; usedAt: string | null }[];
 }
 
 /** 裏メニュー (スタッフ) に見せるチケット。メールアドレス・メモは返さない */
@@ -130,8 +191,12 @@ export interface StaffTicket {
   status: TicketStatus;
   usedAt: string | null;
   usedBy: string | null;
-  source: 'admin' | 'apply';
+  source: 'admin' | 'booking';
   issuedAt: string;
+  slotDate?: string;
+  slotTime?: string;
+  seq?: number;
+  quantity?: number;
 }
 
 export interface StaffTickets {
@@ -148,8 +213,8 @@ export interface StaffSession {
 }
 
 export type CheckinResult =
-  | { result: 'ok'; holderName: string; eventName: string }
-  | { result: 'already_used'; holderName: string; eventName: string; usedAt: string | null; usedBy: string | null }
+  | { result: 'ok'; holderName: string; eventName: string; slot?: string }
+  | { result: 'already_used'; holderName: string; eventName: string; usedAt: string | null; usedBy: string | null; slot?: string }
   /** 別のイベントのチケット (着券しない) */
   | { result: 'wrong_event'; holderName: string; eventName: string }
   | { result: 'invalid' };
@@ -168,8 +233,10 @@ export interface SettingsInput {
   mail?: Partial<MailSettings>;
 }
 
-export const APPLY_CAPACITY_MAX = 1000;
-export const APPLY_PASS_MAX = 40;
+export const SLOT_CAPACITY_MAX = 1000;
+export const SLOTS_MAX = 100;
+export const ORDER_MAX = 10;
+export const BOOKING_PASS_MAX = 40;
 
 export const STAFF_PIN_MIN = 6;
 export const STAFF_PIN_MAX = 32;

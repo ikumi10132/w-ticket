@@ -2,7 +2,7 @@
 import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import QRCode from 'qrcode';
-import { formatDate, formatJst } from '../../../api/src/logic';
+import { formatDate, formatJst, formatSlot } from '../../../api/src/logic';
 import type { PublicTicket } from '../../../api/src/types';
 import { loadConfig, ticketUrl } from '../shared/config';
 import { HttpError, request } from '../shared/http';
@@ -61,11 +61,24 @@ function TicketPage() {
       <div className="stub-top">
         <div className="eyebrow">E-Ticket</div>
         <h1 className="event-name">{ticket.eventName}</h1>
-        {ticket.eventDate && <p className="event-date">{formatDate(ticket.eventDate)}</p>}
+        {ticket.slotDate ? (
+          <p className="event-date">{formatSlot(ticket.slotDate, ticket.slotTime ?? '')}</p>
+        ) : (
+          ticket.eventDate && <p className="event-date">{formatDate(ticket.eventDate)}</p>
+        )}
+        {ticket.venue && <p className="event-date">{ticket.venue}</p>}
         <div className="field">
           <div className="k">お名前</div>
           <div className="v">{ticket.holderName} 様</div>
         </div>
+        {ticket.quantity && ticket.quantity > 1 && ticket.seq && (
+          <div className="field">
+            <div className="k">枚数</div>
+            <div className="v">
+              {ticket.seq} / {ticket.quantity} 枚目
+            </div>
+          </div>
+        )}
         <div className="field">
           <div className="k">状態</div>
           <span className={`status-pill ${used ? 'used' : 'unused'}`}>{used ? `使用済み (${formatJst(ticket.usedAt)})` : '未使用'}</span>

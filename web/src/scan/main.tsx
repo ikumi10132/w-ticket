@@ -302,6 +302,7 @@ function ResultOverlay({ r }: { r: Shown }) {
         <div className="result-icon">✓</div>
         <div className="result-message">入場 OK</div>
         <div className="result-sub">{who}</div>
+        {r.slot && <div className="result-detail">{r.slot} の回</div>}
       </div>
     );
   }
@@ -312,6 +313,7 @@ function ResultOverlay({ r }: { r: Shown }) {
         <div className="result-message">使用済みです</div>
         <div className="result-sub">{who}</div>
         <div className="result-detail">
+          {r.slot && `${r.slot} の回 ・ `}
           {r.usedAt && `使用: ${formatJst(r.usedAt)}`}
           {r.usedBy && ` (${r.usedBy})`}
         </div>

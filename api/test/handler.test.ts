@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import type { APIGatewayProxyEventV2, APIGatewayProxyStructuredResultV2 } from 'aws-lambda';
-import type { CheckinResult, EventItem, PublicApply, PublicTicket, SettingsView, StaffSession, StaffTickets, Ticket } from '../src/types.js';
+import type { CheckinResult, EventItem, PublicBooking, PublicOrder, PublicTicket, SettingsView, StaffSession, StaffTickets, Ticket } from '../src/types.js';
 import { sentMails, store } from './memory-db.js';
 
 process.env.TABLE_NAME = 'ticket';
@@ -231,64 +231,94 @@ test('メール: 共通の送信元に、イベントで入れた項目を重ね
   assert.equal((await call('POST /tickets/{id}/email', { claims: MEMBER, id: noMail.id })).status, 400);
 });
 
-// ---------- 申し込み ----------
+// ---------- 予約 ----------
 
-const openApply = (id: string, apply: Record<string, unknown>) => call<EventItem>('PUT /events/{id}', { claims: ADMIN, id, body: { apply } });
+const SLOTS = [
+  { id: 's1', date: '2099-01-10', time: '13:00', capacity: 3 },
+  { id: 's0', date: '2099-01-10', time: '10:00', capacity: 10 },
+  { id: 'past', date: '2000-01-01', time: '10:00', capacity: 10 },
+];
+const setBooking = (id: string, booking: Record<string, unknown>) => call<EventItem>('PUT /events/{id}', { claims: ADMIN, id, body: { booking } });
+const book = (id: string, body: Record<string, unknown>, ip?: string) =>
+  call<{ orderId: string }>('POST /public/booking/{id}', { id, ip, body: { holderName: '予約 太郎', quantity: 1, ...body } });
 
-test('申し込み: 受け付けていないイベントは 404。定員なしでは受け付けられない', async () => {
+test('予約: 受け付けていないイベントは 404。回がないと受け付けられない。回は日時の順', async () => {
   const ev = await newEvent();
-  assert.equal((await call('GET /public/apply/{id}', { id: ev.id })).status, 404);
-  assert.equal((await openApply(ev.id, { open: true })).status, 400);
-  const r = await openApply(ev.id, { open: true, capacity: 2 });
-  assert.equal(r.status, 200);
-  assert.deepEqual(r.body.apply, { open: true, capacity: 2, hasPass: false, askEmail: false });
-  const page = await call<PublicApply>('GET /public/apply/{id}', { id: ev.id });
+  assert.equal((await call('GET /public/booking/{id}', { id: ev.id })).status, 404);
+  assert.equal((await setBooking(ev.id, { open: true })).status, 400);
+  const r = await setBooking(ev.id, { open: true, venue: '公民館', description: '楽しい会', maxPerOrder: 4, slots: SLOTS });
+  assert.equal(r.status, 200, r.body.message);
+  assert.deepEqual(r.body.booking.slots.map((s) => s.id), ['past', 's0', 's1']);
+  const page = await call<PublicBooking>('GET /public/booking/{id}', { id: ev.id });
   assert.equal(page.status, 200);
-  assert.deepEqual(page.body, { eventName: '夏祭り', eventDate: '2026-08-01', open: true, full: false, remaining: 2, needPass: false, askEmail: false });
+  assert.equal(page.body.venue, '公民館');
+  // 始まった回は出さない
+  assert.deepEqual(page.body.slots.map((s) => [s.id, s.remaining]), [['s0', 10], ['s1', 3]]);
+  // 入力チェック
+  assert.equal((await setBooking(ev.id, { slots: [{ id: 'x', date: '2099-1-1', time: '10:00', capacity: 1 }] })).status, 400);
+  assert.equal((await setBooking(ev.id, { slots: [{ id: 'x', date: '2099-01-01', time: '25:00', capacity: 1 }] })).status, 400);
+  assert.equal((await setBooking(ev.id, { maxPerOrder: 11 })).status, 400);
 });
 
-test('申し込み: その場でチケットが出て、定員を超えると締め切る', async () => {
+test('予約: 枚数分のチケットが出て、予約の URL でまとめて見られる。回の定員を超えない', async () => {
   const ev = await newEvent();
-  await openApply(ev.id, { open: true, capacity: 2 });
-  const a = await call<{ ticketId: string }>('POST /public/apply/{id}', { id: ev.id, body: { holderName: '参加 一郎' } });
-  assert.equal(a.status, 201, a.body.message);
-  const pub = await call<PublicTicket>('GET /public/tickets/{id}', { id: a.body.ticketId });
-  assert.equal(pub.body.holderName, '参加 一郎');
-  assert.equal((await call('POST /public/apply/{id}', { id: ev.id, body: { holderName: '参加 二郎' } })).status, 201);
-  const full = await call<{ message: string }>('POST /public/apply/{id}', { id: ev.id, body: { holderName: '参加 三郎' } });
-  assert.equal(full.status, 409);
-  assert.equal((await call<PublicApply>('GET /public/apply/{id}', { id: ev.id })).body.full, true);
-  // 管理者の一覧では「申し込み」と分かる
-  const list = await call<Ticket[]>('GET /events/{id}/tickets', { claims: ADMIN, id: ev.id });
-  assert.deepEqual(list.body.map((t) => t.source).sort(), ['apply', 'apply']);
-  assert.equal((await call<EventItem[]>('GET /events', { claims: ADMIN })).body[0]!.appliedCount, 2);
-  // 申し込みのチケットもスキャナーで着券できる
-  const c = await call<CheckinResult>('POST /staff/checkin', { pin: PIN, body: { ticket: a.body.ticketId } });
+  await setBooking(ev.id, { open: true, venue: '公民館', maxPerOrder: 3, slots: SLOTS });
+  const r = await book(ev.id, { slotId: 's1', quantity: 2 });
+  assert.equal(r.status, 201, r.body.message);
+  const order = await call<PublicOrder>('GET /public/orders/{id}', { id: r.body.orderId });
+  assert.equal(order.status, 200);
+  assert.equal(order.body.quantity, 2);
+  assert.equal(order.body.slotTime, '13:00');
+  assert.equal(order.body.orderNo.length, 8);
+  assert.deepEqual(order.body.tickets.map((t) => t.seq), [1, 2]);
+  const t = await call<PublicTicket>('GET /public/tickets/{id}', { id: order.body.tickets[1]!.id });
+  assert.deepEqual([t.body.slotDate, t.body.slotTime, t.body.seq, t.body.quantity, t.body.venue], ['2099-01-10', '13:00', 2, 2, '公民館']);
+  // 残り 1 枚に 2 枚は取れない。1 枚は取れる。そのあとは満員
+  assert.equal((await book(ev.id, { slotId: 's1', quantity: 2 })).status, 409);
+  assert.equal((await book(ev.id, { slotId: 's1', quantity: 1 })).status, 201);
+  assert.equal((await book(ev.id, { slotId: 's1', quantity: 1 })).status, 409);
+  const page = await call<PublicBooking>('GET /public/booking/{id}', { id: ev.id });
+  assert.equal(page.body.slots.find((s) => s.id === 's1')!.remaining, 0);
+  // 1 回の予約の上限・始まった回・ない回
+  assert.equal((await book(ev.id, { slotId: 's0', quantity: 4 })).status, 400);
+  assert.equal((await book(ev.id, { slotId: 'past', quantity: 1 })).status, 400);
+  assert.equal((await book(ev.id, { slotId: 'nope', quantity: 1 })).status, 400);
+  // 管理画面: 回ごとの予約数
+  const evs = await call<EventItem[]>('GET /events', { claims: ADMIN });
+  assert.equal(evs.body[0]!.bookedCount, 3);
+  assert.equal(evs.body[0]!.booking.slots.find((s) => s.id === 's1')!.booked, 3);
+  // 予約が入った回は消せない・定員を予約数より減らせない
+  assert.equal((await setBooking(ev.id, { slots: SLOTS.filter((s) => s.id !== 's1') })).status, 400);
+  assert.equal((await setBooking(ev.id, { slots: SLOTS.map((s) => (s.id === 's1' ? { ...s, capacity: 2 } : s)) })).status, 400);
+  assert.equal((await setBooking(ev.id, { slots: SLOTS.map((s) => (s.id === 's1' ? { ...s, capacity: 5 } : s)) })).status, 200);
+  // 予約のチケットもスキャナーで着券でき、回が出る
+  const c = await call<CheckinResult>('POST /staff/checkin', { pin: PIN, body: { ticket: order.body.tickets[0]!.id } });
   assert.equal(c.body.result, 'ok');
+  assert.equal(c.body.result === 'ok' && c.body.slot, '2099年1月10日(土) 13:00');
 });
 
-test('申し込み: 合言葉・メール必須・終了したイベント', async () => {
+test('予約: 合言葉・メール必須・終了したイベント', async () => {
   const ev = await newEvent();
-  await openApply(ev.id, { open: true, capacity: 5, pass: 'ナツマツリ', askEmail: true });
-  assert.equal((await call<PublicApply>('GET /public/apply/{id}', { id: ev.id })).body.needPass, true);
-  assert.equal((await call('POST /public/apply/{id}', { id: ev.id, body: { holderName: 'a', email: 'a@example.com', pass: 'ちがう' } })).status, 401);
-  assert.equal((await call('POST /public/apply/{id}', { id: ev.id, body: { holderName: 'a', pass: 'ﾅﾂﾏﾂﾘ' } })).status, 400);
+  await setBooking(ev.id, { open: true, slots: SLOTS, pass: 'ナツマツリ', askEmail: true });
+  assert.equal((await call<PublicBooking>('GET /public/booking/{id}', { id: ev.id })).body.needPass, true);
+  assert.equal((await book(ev.id, { slotId: 's0', email: 'a@example.com', pass: 'ちがう' })).status, 401);
+  assert.equal((await book(ev.id, { slotId: 's0', pass: 'ﾅﾂﾏﾂﾘ' })).status, 400);
   // 全角・半角、ひらがな・カタカナは区別しない
-  assert.equal((await call('POST /public/apply/{id}', { id: ev.id, body: { holderName: 'a', email: 'a@example.com', pass: 'ﾅﾂﾏﾂﾘ' } })).status, 201);
-  assert.equal((await call('POST /public/apply/{id}', { id: ev.id, body: { holderName: 'b', email: 'b@example.com', pass: 'なつまつり' } })).status, 201);
-  // 合言葉を外す
-  await openApply(ev.id, { pass: '' });
-  assert.equal((await call<PublicApply>('GET /public/apply/{id}', { id: ev.id })).body.needPass, false);
+  assert.equal((await book(ev.id, { slotId: 's0', email: 'a@example.com', pass: 'ﾅﾂﾏﾂﾘ' })).status, 201);
+  assert.equal((await book(ev.id, { slotId: 's0', email: 'b@example.com', pass: 'なつまつり' })).status, 201);
+  await setBooking(ev.id, { pass: '' });
+  assert.equal((await call<PublicBooking>('GET /public/booking/{id}', { id: ev.id })).body.needPass, false);
   await call('PUT /events/{id}', { claims: ADMIN, id: ev.id, body: { status: 'closed' } });
-  assert.equal((await call<PublicApply>('GET /public/apply/{id}', { id: ev.id })).body.open, false);
-  assert.equal((await call('POST /public/apply/{id}', { id: ev.id, body: { holderName: 'b', email: 'b@example.com' } })).status, 403);
+  assert.equal((await call<PublicBooking>('GET /public/booking/{id}', { id: ev.id })).body.open, false);
+  assert.equal((await book(ev.id, { slotId: 's0', email: 'c@example.com' })).status, 403);
+  assert.equal((await call('GET /public/orders/{id}', { id: '00000000-0000-4000-8000-000000000000' })).status, 404);
 });
 
-test('申し込み: 同じ送り元からの連続した申し込みは止める', async () => {
+test('予約: 同じ送り元からの続けての予約は止める', async () => {
   const ev = await newEvent();
-  await openApply(ev.id, { open: true, capacity: 100 });
-  for (let i = 0; i < 5; i++) assert.equal((await call('POST /public/apply/{id}', { id: ev.id, ip: '10.9.9.9', body: { holderName: `n${i}` } })).status, 201);
-  assert.equal((await call('POST /public/apply/{id}', { id: ev.id, ip: '10.9.9.9', body: { holderName: 'n5' } })).status, 429);
+  await setBooking(ev.id, { open: true, slots: [{ id: 'a', date: '2099-01-01', time: '10:00', capacity: 100 }] });
+  for (let i = 0; i < 5; i++) assert.equal((await book(ev.id, { slotId: 'a' }, '10.9.9.9')).status, 201);
+  assert.equal((await book(ev.id, { slotId: 'a' }, '10.9.9.9')).status, 429);
 });
 
 // ---------- 裏メニュー (スタッフ) ----------

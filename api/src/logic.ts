@@ -67,3 +67,17 @@ export function formatDate(ymd: string): string {
   const wd = WEEKDAYS[new Date(Date.UTC(y, mo - 1, d)).getUTCDay()];
   return `${y}年${mo}月${d}日(${wd})`;
 }
+
+/** 予約の回の表示: 2026年12月24日(木) 10:00 */
+export const formatSlot = (date: string, time: string) => `${formatDate(date)} ${time}`.trim();
+
+/** 日本時間の今 (YYYY-MM-DDTHH:MM)。予約の回が始まったかどうかに使う */
+export const nowJst = (now = Date.now()) => new Date(now + 9 * 3600_000).toISOString().slice(0, 16);
+
+/** 残りの枚数から、予約ページの印 (◎ ○ △ ×) */
+export function availabilityMark(remaining: number, capacity: number): '◎' | '○' | '△' | '×' {
+  if (remaining <= 0) return '×';
+  if (remaining <= Math.max(3, capacity * 0.2)) return '△';
+  if (remaining <= capacity * 0.5) return '○';
+  return '◎';
+}

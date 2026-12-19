@@ -16,8 +16,9 @@
 //   POST /staff/undo                 裏メニュー: 着券の取り消し (使用済み → 未使用)
 // 参加者 (ログインなし)
 //   GET  /public/tickets/{id}        チケットの表示 (イベント名・日付・氏名・状態だけ)
-//   GET  /public/apply/{id}          申し込みページ (イベント名・日付・受付中か・残りの枚数)
-//   POST /public/apply/{id}          申し込む (チケットをその場で発行する。定員まで)
+//   GET  /public/booking/{id}        予約ページ (イベントの紹介・これからの回と残りの枚数)
+//   POST /public/booking/{id}        予約する (回と枚数を選ぶ。その場でチケットを枚数分発行する。回の定員まで)
+//   GET  /public/orders/{id}         予約の内容 (予約した人だけが知っている URL)
 import { randomUUID } from 'node:crypto';
 import type {
   APIGatewayProxyEventV2,
@@ -25,20 +26,24 @@ import type {
   APIGatewayProxyStructuredResultV2,
 } from 'aws-lambda';
 import * as db from './db.js';
-import { extractTicketId, groupsFromClaim, isAddressInDomain, isEmail, isTicketId } from './logic.js';
+import { extractTicketId, formatSlot, groupsFromClaim, isAddressInDomain, isEmail, isTicketId, nowJst } from './logic.js';
 import { sendTicketMail } from './mail.js';
 import { newPinSecret, pinKey } from './pin.js';
 import {
-  APPLY_CAPACITY_MAX,
-  APPLY_PASS_MAX,
+  BOOKING_PASS_MAX,
+  ORDER_MAX,
+  SLOT_CAPACITY_MAX,
+  SLOTS_MAX,
   STAFF_PIN_MAX,
   STAFF_PIN_MIN,
   type CheckinResult,
   type EventItem,
-  type ApplySettings,
+  type BookingSettings,
   type MailSettings,
-  type PublicApply,
+  type PublicBooking,
+  type PublicOrder,
   type PublicTicket,
+  type Slot,
   type StaffTicket,
   type StaffTickets,
   type SettingsView,
@@ -155,14 +160,24 @@ function eventView(e: db.StoredEvent, tickets: Ticket[] = []): EventItem {
     createdAt: e.createdAt,
     ticketCount: mine.length,
     usedCount: mine.filter((t) => t.status === 'used').length,
-    apply: applyView(e),
-    appliedCount: mine.filter((t) => t.source === 'apply').length,
+    booking: bookingView(e, mine),
+    bookedCount: mine.filter((t) => t.source === 'booking').length,
   };
 }
 
-function applyView(e: db.StoredEvent): ApplySettings {
-  const a = e.apply;
-  return { open: !!a?.open, capacity: a?.capacity ?? 0, hasPass: !!a?.passKey, askEmail: !!a?.askEmail };
+const DEFAULT_MAX_PER_ORDER = 4;
+
+function bookingView(e: db.StoredEvent, mine: Ticket[]): BookingSettings {
+  const b = e.booking;
+  return {
+    open: !!b?.open,
+    description: b?.description ?? '',
+    venue: b?.venue ?? '',
+    maxPerOrder: b?.maxPerOrder ?? DEFAULT_MAX_PER_ORDER,
+    hasPass: !!b?.passKey,
+    askEmail: !!b?.askEmail,
+    slots: (b?.slots ?? []).map((s) => ({ ...s, booked: mine.filter((t) => t.slotId === s.id).length })),
+  };
 }
 
 /** 合言葉は全角・半角、大文字・小文字、ひらがな・カタカナを区別しない */
@@ -175,25 +190,61 @@ const normalizePass = (v: unknown) =>
         .replace(/[\u30a1-\u30f6]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60))
     : '';
 
-/** 申し込みの設定を確かめて、今の設定に重ねる */
-async function parseApply(v: unknown, cur: db.StoredEvent['apply']): Promise<NonNullable<db.StoredEvent['apply']>> {
+const SLOT_ID_RE = /^[A-Za-z0-9_-]{1,16}$/;
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+function parseSlots(v: unknown): Slot[] {
+  if (!Array.isArray(v)) throw new HttpError(400, '回の一覧が正しくありません');
+  if (v.length > SLOTS_MAX) throw new HttpError(400, `回は ${SLOTS_MAX} 個までです`);
+  const slots = v.map((raw): Slot => {
+    const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+    const id = typeof r.id === 'string' && SLOT_ID_RE.test(r.id) ? r.id : '';
+    const date = str(r.date, 10);
+    const time = str(r.time, 5);
+    const capacity = Number(r.capacity);
+    if (!id) throw new HttpError(400, '回の id が正しくありません');
+    if (!DATE_RE.test(date)) throw new HttpError(400, '回の日付は YYYY-MM-DD で入力してください');
+    if (!TIME_RE.test(time)) throw new HttpError(400, '回の時刻は HH:MM で入力してください');
+    if (!Number.isInteger(capacity) || capacity < 1 || capacity > SLOT_CAPACITY_MAX) throw new HttpError(400, `回の定員は 1〜${SLOT_CAPACITY_MAX} 枚にしてください`);
+    return { id, date, time, capacity };
+  });
+  if (new Set(slots.map((s) => s.id)).size !== slots.length) throw new HttpError(400, '同じ id の回があります');
+  return slots.sort((a, b) => `${a.date}T${a.time}`.localeCompare(`${b.date}T${b.time}`));
+}
+
+/** 予約の設定を確かめて、今の設定に重ねる。回を変えるときは、予約が入っている回を消したり定員を減らしすぎたりしない */
+async function parseBooking(v: unknown, eventId: string, cur: db.StoredEvent['booking']): Promise<db.StoredBooking> {
   const b = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>;
-  const next = { open: false, capacity: 0, askEmail: false, ...cur };
+  const next: db.StoredBooking = { open: false, description: '', venue: '', maxPerOrder: DEFAULT_MAX_PER_ORDER, askEmail: false, slots: [], ...cur };
   if (b.open !== undefined) next.open = b.open === true;
   if (b.askEmail !== undefined) next.askEmail = b.askEmail === true;
-  if (b.capacity !== undefined) {
-    const n = Number(b.capacity);
-    if (!Number.isInteger(n) || n < 1 || n > APPLY_CAPACITY_MAX) throw new HttpError(400, `定員は 1〜${APPLY_CAPACITY_MAX} 枚にしてください`);
-    next.capacity = n;
+  if (b.description !== undefined) next.description = str(b.description, 2000);
+  if (b.venue !== undefined) next.venue = str(b.venue, 100);
+  if (b.maxPerOrder !== undefined) {
+    const n = Number(b.maxPerOrder);
+    if (!Number.isInteger(n) || n < 1 || n > ORDER_MAX) throw new HttpError(400, `1 回の予約の枚数は 1〜${ORDER_MAX} 枚にしてください`);
+    next.maxPerOrder = n;
   }
   if (b.pass !== undefined) {
     const pass = normalizePass(b.pass);
-    if (pass.length > APPLY_PASS_MAX) throw new HttpError(400, `合言葉は ${APPLY_PASS_MAX} 文字までにしてください`);
-    if (pass) next.passKey = pinKey(`apply:${pass}`, await secret());
+    if (pass.length > BOOKING_PASS_MAX) throw new HttpError(400, `合言葉は ${BOOKING_PASS_MAX} 文字までにしてください`);
+    if (pass) next.passKey = pinKey(`booking:${pass}`, await secret());
     else delete next.passKey;
   }
-  // 定員を決めないと受け付けられない (だれでも開けるページなので、取られすぎないように)
-  if (next.open && next.capacity < 1) throw new HttpError(400, '申し込みを受け付けるには、定員を決めてください');
+  if (b.slots !== undefined) {
+    const slots = parseSlots(b.slots);
+    const counts = cur?.slots?.length ? await db.slotCounts(eventId) : {};
+    for (const old of cur?.slots ?? []) {
+      const n = counts[old.id] ?? 0;
+      if (!n) continue;
+      const kept = slots.find((s) => s.id === old.id);
+      const label = formatSlot(old.date, old.time);
+      if (!kept) throw new HttpError(400, `${label} の回は予約が入っているので消せません`);
+      if (kept.capacity < n) throw new HttpError(400, `${label} の回は ${n} 枚予約されているので、定員を ${n} より少なくできません`);
+    }
+    next.slots = slots;
+  }
+  if (next.open && !next.slots.length) throw new HttpError(400, '予約を受け付けるには、回 (日時と定員) を 1 つ以上作ってください');
   return next;
 }
 
@@ -276,7 +327,7 @@ async function adminRoute(event: APIGatewayProxyEventV2WithJWTAuthorizer, sub: s
         next.status = b.status;
       }
       if (b.mail !== undefined) next.mail = parseMail(b.mail, true);
-      if (b.apply !== undefined) next.apply = await parseApply(b.apply, cur?.apply);
+      if (b.booking !== undefined) next.booking = await parseBooking(b.booking, next.id, cur?.booking);
 
       let newPinKey: string | undefined;
       if (b.staffPin !== undefined) {
@@ -411,8 +462,12 @@ async function staffRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProx
       status: t.status,
       usedAt: t.usedAt ?? null,
       usedBy: t.usedBy ?? null,
-      source: t.source === 'apply' ? 'apply' : 'admin',
+      source: t.source === 'booking' ? 'booking' : 'admin',
       issuedAt: t.issuedAt,
+      slotDate: t.slotDate,
+      slotTime: t.slotTime,
+      seq: t.seq,
+      quantity: t.quantity,
     }));
     return json(200, { total: tickets.length, used: tickets.filter((t) => t.status === 'used').length, tickets } satisfies StaffTickets);
   }
@@ -439,13 +494,15 @@ async function staffRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProx
   const r = await db.checkIn(id, new Date().toISOString(), operator);
   if (r.result === 'invalid') return json(200, { result: 'invalid' } satisfies CheckinResult);
   const t = r.ticket;
-  if (r.result === 'ok') return json(200, { result: 'ok', holderName: t.holderName, eventName: ev.name } satisfies CheckinResult);
+  const slot = t.slotDate && t.slotTime ? formatSlot(t.slotDate, t.slotTime) : undefined;
+  if (r.result === 'ok') return json(200, { result: 'ok', holderName: t.holderName, eventName: ev.name, slot } satisfies CheckinResult);
   return json(200, {
     result: 'already_used',
     holderName: t.holderName,
     eventName: ev.name,
     usedAt: t.usedAt ?? null,
     usedBy: t.usedBy ?? null,
+    slot,
   } satisfies CheckinResult);
 }
 
@@ -462,61 +519,80 @@ async function publicRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayPro
     holderName: t.holderName,
     status: t.status,
     usedAt: t.usedAt ?? null,
+    ...(t.source === 'booking' && {
+      slotDate: t.slotDate,
+      slotTime: t.slotTime,
+      venue: ev?.booking?.venue || undefined,
+      seq: t.seq,
+      quantity: t.quantity,
+    }),
   };
   return json(200, body);
 }
 
-// ---------- 申し込み (ログインなし) ----------
+// ---------- 予約 (ログインなし) ----------
 
-/** 申し込みの回数 (送り元ごと)。10 分に APPLY_LIMIT 枚まで。合言葉の間違いもここで数える */
-const APPLY_LIMIT = 5;
+/** 予約の回数 (送り元ごと)。10 分に BOOK_LIMIT 回まで。合言葉の間違いもここで数える */
+const BOOK_LIMIT = 5;
 const PASS_FAIL_LIMIT = 10;
-const applies = new Map<string, number[]>();
+const bookings = new Map<string, number[]>();
 const passFailures = new Map<string, number[]>();
 
-async function applyRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyStructuredResultV2> {
+async function bookingRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyStructuredResultV2> {
   const id = (event.pathParameters?.id ?? '').toLowerCase();
   const ev = isTicketId(id) ? await db.getEvent(id) : null;
-  // 申し込みを受け付けていないイベントは、あることも分からないようにする
-  if (!ev || !ev.apply?.open) throw new HttpError(404, '申し込みページが見つかりません。URL を確かめてください');
-  const a = ev.apply;
-  const taken = await db.appliedCount(ev.id);
+  // 予約を受け付けていないイベントは、あることも分からないようにする
+  if (!ev || !ev.booking?.open) throw new HttpError(404, '予約ページが見つかりません。URL を確かめてください');
+  const bk = ev.booking;
   const accepting = ev.status === 'open';
+  const now = nowJst();
+  const upcoming = bk.slots.filter((s) => `${s.date}T${s.time}` > now);
 
-  if (event.routeKey === 'GET /public/apply/{id}') {
-    const body: PublicApply = {
+  if (event.routeKey === 'GET /public/booking/{id}') {
+    const counts = await db.slotCounts(ev.id);
+    const body: PublicBooking = {
       eventName: ev.name,
       eventDate: ev.date,
-      open: accepting && taken < a.capacity,
-      full: taken >= a.capacity,
-      remaining: Math.max(0, a.capacity - taken),
-      needPass: !!a.passKey,
-      askEmail: a.askEmail,
+      venue: bk.venue,
+      description: bk.description,
+      open: accepting,
+      needPass: !!bk.passKey,
+      askEmail: bk.askEmail,
+      maxPerOrder: bk.maxPerOrder,
+      slots: upcoming.map((s) => ({ id: s.id, date: s.date, time: s.time, capacity: s.capacity, remaining: Math.max(0, s.capacity - (counts[s.id] ?? 0)) })),
     };
     return json(200, body);
   }
 
-  // POST /public/apply/{id}
+  // POST /public/booking/{id}
   const ip = event.requestContext.http?.sourceIp ?? 'unknown';
   if (!accepting) throw new HttpError(403, 'このイベントの受付は終了しました');
-  if (tooMany(passFailures, ip, PASS_FAIL_LIMIT - 1, false) || tooMany(applies, ip, APPLY_LIMIT - 1, false)) {
-    throw new HttpError(429, '申し込みが多すぎます。しばらく待ってからやり直してください');
+  if (tooMany(passFailures, ip, PASS_FAIL_LIMIT - 1, false) || tooMany(bookings, ip, BOOK_LIMIT - 1, false)) {
+    throw new HttpError(429, '予約が多すぎます。しばらく待ってからやり直してください');
   }
   const b = parseBody(event);
-  if (a.passKey && pinKey(`apply:${normalizePass(b.pass)}`, await secret()) !== a.passKey) {
+  if (bk.passKey && pinKey(`booking:${normalizePass(b.pass)}`, await secret()) !== bk.passKey) {
     tooMany(passFailures, ip, PASS_FAIL_LIMIT, true);
     await new Promise((r) => setTimeout(r, 500));
     throw new HttpError(401, '合言葉が違います');
   }
+  const slot = upcoming.find((s) => s.id === b.slotId);
+  if (!slot) throw new HttpError(400, 'この回は予約できません (始まったか、なくなりました)。ほかの回を選んでください');
+  const qty = Number(b.quantity);
+  if (!Number.isInteger(qty) || qty < 1 || qty > bk.maxPerOrder) throw new HttpError(400, `枚数は 1〜${bk.maxPerOrder} 枚で選んでください`);
   const holderName = str(b.holderName, 60);
   const email = str(b.email, 254);
   if (!holderName) throw new HttpError(400, 'お名前を入力してください');
-  if (a.askEmail && !email) throw new HttpError(400, 'メールアドレスを入力してください');
+  if (bk.askEmail && !email) throw new HttpError(400, 'メールアドレスを入力してください');
   if (email && !isEmail(email)) throw new HttpError(400, 'メールアドレスの形が正しくありません');
 
-  if (!(await db.takeSeat(ev.id, a.capacity))) throw new HttpError(409, '定員に達したため、申し込みを締め切りました');
-  tooMany(applies, ip, APPLY_LIMIT, true);
-  const ticket: Ticket = {
+  if (!(await db.takeSeats(ev.id, slot.id, qty, slot.capacity))) {
+    throw new HttpError(409, `${formatSlot(slot.date, slot.time)} の回は残りが足りません。枚数を減らすか、ほかの回を選んでください`);
+  }
+  tooMany(bookings, ip, BOOK_LIMIT, true);
+  const issuedAt = new Date().toISOString();
+  const orderId = randomUUID();
+  const tickets: Ticket[] = Array.from({ length: qty }, (_, i) => ({
     id: randomUUID(),
     eventId: ev.id,
     eventName: ev.name,
@@ -524,26 +600,58 @@ async function applyRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProx
     email,
     notes: '',
     status: 'unused',
-    issuedAt: new Date().toISOString(),
-    issuedBy: '申し込み',
+    issuedAt,
+    issuedBy: `予約 ${orderNo(orderId)}`,
     usedAt: null,
     usedBy: null,
     emailedAt: null,
-    source: 'apply',
-  };
+    source: 'booking',
+    slotId: slot.id,
+    slotDate: slot.date,
+    slotTime: slot.time,
+    orderId,
+    seq: i + 1,
+    quantity: qty,
+  }));
   try {
-    await db.putTicket(ticket);
+    for (const t of tickets) await db.putTicket(t);
+    await db.putOrder({ id: orderId, eventId: ev.id, slotId: slot.id, holderName, email, ticketIds: tickets.map((t) => t.id), createdAt: issuedAt });
   } catch (e) {
-    await db.releaseSeat(ev.id);
+    await db.releaseSeats(ev.id, slot.id, qty);
     throw e;
   }
-  return json(201, { ticketId: ticket.id });
+  return json(201, { orderId });
+}
+
+/** 予約番号 (画面に出す短いもの)。URL の orderId そのものは長い乱数 */
+const orderNo = (orderId: string) => orderId.replace(/-/g, '').slice(0, 8).toUpperCase();
+
+async function orderRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyStructuredResultV2> {
+  const id = (event.pathParameters?.id ?? '').toLowerCase();
+  const o = isTicketId(id) ? await db.getOrder(id) : null;
+  if (!o) throw new HttpError(404, '予約が見つかりません。URL を確かめてください');
+  const ev = await db.getEvent(o.eventId);
+  const tickets = (await Promise.all(o.ticketIds.map((t) => db.getTicket(t)))).filter((t): t is Ticket => !!t);
+  const first = tickets[0];
+  const body: PublicOrder = {
+    orderNo: orderNo(o.id),
+    eventName: ev?.name ?? first?.eventName ?? '',
+    venue: ev?.booking?.venue ?? '',
+    slotDate: first?.slotDate ?? '',
+    slotTime: first?.slotTime ?? '',
+    holderName: o.holderName,
+    quantity: o.ticketIds.length,
+    createdAt: o.createdAt,
+    tickets: tickets.map((t) => ({ id: t.id, seq: t.seq ?? 1, status: t.status, usedAt: t.usedAt ?? null })).sort((a, b) => a.seq - b.seq),
+  };
+  return json(200, body);
 }
 
 export async function handler(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyStructuredResultV2> {
   try {
     if (event.routeKey === 'GET /public/tickets/{id}') return await publicRoute(event);
-    if (event.routeKey.endsWith(' /public/apply/{id}')) return await applyRoute(event);
+    if (event.routeKey.endsWith(' /public/booking/{id}')) return await bookingRoute(event);
+    if (event.routeKey === 'GET /public/orders/{id}') return await orderRoute(event);
     if (event.routeKey.startsWith('POST /staff/')) return await staffRoute(event);
 
     const claims = (event as APIGatewayProxyEventV2WithJWTAuthorizer).requestContext.authorizer?.jwt?.claims;
@@ -566,7 +674,7 @@ export const resetForTest = () => {
   settingsCache = undefined;
   secretCache = undefined;
   failures.clear();
-  applies.clear();
+  bookings.clear();
   passFailures.clear();
   nameCache.clear();
 };

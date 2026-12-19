@@ -54,11 +54,11 @@ function putAllowed(put: any): boolean {
           Item: old && i.ReturnValuesOnConditionCheckFailure === 'ALL_OLD' ? (marshall(old) as any) : undefined,
         });
       };
-      // 申し込みの枚数 (なければ作る)
-      if (i.UpdateExpression === 'ADD n :one') {
+      // 予約の枚数 (なければ作る)
+      if (i.UpdateExpression === 'ADD n :q') {
         const n = typeof cur?.n === 'number' ? cur.n : 0;
-        if (cond.includes('n < :cap') && cur && n >= v[':cap']) fail();
-        store.set(key(i.Key), { ...i.Key, ...cur, n: n + v[':one'] });
+        if (cond.includes('n <= :max') && cur && n > v[':max']) fail();
+        store.set(key(i.Key), { ...i.Key, ...cur, n: n + v[':q'] });
         return {};
       }
       if (!cur) fail();
@@ -71,6 +71,10 @@ function putAllowed(put: any): boolean {
     }
     case 'QueryCommand': {
       const pk = i.ExpressionAttributeValues[':pk'];
+      if (i.KeyConditionExpression === 'PK = :pk AND begins_with(SK, :sk)') {
+        const sk = i.ExpressionAttributeValues[':sk'];
+        return { Items: [...store.values()].filter((x) => x.PK === pk && x.SK.startsWith(sk)).map((x) => structuredClone(x)) };
+      }
       const Items = [...store.values()]
         .filter((x) => x.GSI1PK === pk)
         .sort((a, b) => String(a.GSI1SK).localeCompare(String(b.GSI1SK)) * (i.ScanIndexForward === false ? -1 : 1))

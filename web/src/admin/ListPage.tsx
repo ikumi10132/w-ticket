@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { formatJst } from '../../../api/src/logic';
+import { formatJst, formatSlot } from '../../../api/src/logic';
 import { ticketUrl } from '../shared/config';
 import type { Shared } from './App';
 import { copyText } from './util';
@@ -78,6 +78,12 @@ export function ListPage(p: Shared) {
                 <tr key={t.id}>
                   <td>
                     {t.holderName}
+                    {t.slotDate && (
+                      <div className="sub">
+                        {formatSlot(t.slotDate, t.slotTime ?? '')}
+                        {t.quantity && t.quantity > 1 && ` ・ ${t.seq}/${t.quantity} 枚目`}
+                      </div>
+                    )}
                     {t.notes && <div className="sub">{t.notes}</div>}
                     {t.email && (
                       <div className="sub">
