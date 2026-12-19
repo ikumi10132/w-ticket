@@ -200,7 +200,12 @@ export class WTicketStack extends cdk.Stack {
     const none = new apigw.HttpNoneAuthorizer();
     api.addRoutes({ path: '/staff/session', methods: [POST], integration, authorizer: none });
     api.addRoutes({ path: '/staff/checkin', methods: [POST], integration, authorizer: none });
+    // 裏メニュー (入場の状況・着券の取り消し)。PIN を Lambda で確かめる
+    api.addRoutes({ path: '/staff/tickets', methods: [POST], integration, authorizer: none });
+    api.addRoutes({ path: '/staff/undo', methods: [POST], integration, authorizer: none });
     api.addRoutes({ path: '/public/tickets/{id}', methods: [GET], integration, authorizer: none });
+    // 申し込み (参加者が自分でチケットを取る)。定員まで・送り元ごとに 10 分 5 枚まで
+    api.addRoutes({ path: '/public/apply/{id}', methods: [GET, POST], integration, authorizer: none });
 
     const stage = api.defaultStage?.node.defaultChild as apigw.CfnStage;
     // 総当たり・連打を防ぐ (入場ゲートで数台が同時に読んでも足りる量)

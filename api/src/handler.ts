@@ -12,8 +12,12 @@
 // スタッフ (W-SSO は使わない。ヘッダー X-Staff-Pin の PIN で確認。PIN はイベントごとで、PIN からイベントが決まる)
 //   POST /staff/session              PIN が正しいか (そのイベントを返す)
 //   POST /staff/checkin              着券 (PIN のイベントのチケットだけ)
+//   POST /staff/tickets              裏メニュー: そのイベントのチケットの一覧と入場の数 (メール・メモは返さない)
+//   POST /staff/undo                 裏メニュー: 着券の取り消し (使用済み → 未使用)
 // 参加者 (ログインなし)
 //   GET  /public/tickets/{id}        チケットの表示 (イベント名・日付・氏名・状態だけ)
+//   GET  /public/apply/{id}          申し込みページ (イベント名・日付・受付中か・残りの枚数)
+//   POST /public/apply/{id}          申し込む (チケットをその場で発行する。定員まで)
 import { randomUUID } from 'node:crypto';
 import type {
   APIGatewayProxyEventV2,
@@ -25,12 +29,18 @@ import { extractTicketId, groupsFromClaim, isAddressInDomain, isEmail, isTicketI
 import { sendTicketMail } from './mail.js';
 import { newPinSecret, pinKey } from './pin.js';
 import {
+  APPLY_CAPACITY_MAX,
+  APPLY_PASS_MAX,
   STAFF_PIN_MAX,
   STAFF_PIN_MIN,
   type CheckinResult,
   type EventItem,
+  type ApplySettings,
   type MailSettings,
+  type PublicApply,
   type PublicTicket,
+  type StaffTicket,
+  type StaffTickets,
   type SettingsView,
   type StaffSession,
   type Ticket,
@@ -145,7 +155,46 @@ function eventView(e: db.StoredEvent, tickets: Ticket[] = []): EventItem {
     createdAt: e.createdAt,
     ticketCount: mine.length,
     usedCount: mine.filter((t) => t.status === 'used').length,
+    apply: applyView(e),
+    appliedCount: mine.filter((t) => t.source === 'apply').length,
   };
+}
+
+function applyView(e: db.StoredEvent): ApplySettings {
+  const a = e.apply;
+  return { open: !!a?.open, capacity: a?.capacity ?? 0, hasPass: !!a?.passKey, askEmail: !!a?.askEmail };
+}
+
+/** 合言葉は全角・半角、大文字・小文字、ひらがな・カタカナを区別しない */
+const normalizePass = (v: unknown) =>
+  typeof v === 'string'
+    ? v
+        .normalize('NFKC')
+        .trim()
+        .toLowerCase()
+        .replace(/[\u30a1-\u30f6]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60))
+    : '';
+
+/** 申し込みの設定を確かめて、今の設定に重ねる */
+async function parseApply(v: unknown, cur: db.StoredEvent['apply']): Promise<NonNullable<db.StoredEvent['apply']>> {
+  const b = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>;
+  const next = { open: false, capacity: 0, askEmail: false, ...cur };
+  if (b.open !== undefined) next.open = b.open === true;
+  if (b.askEmail !== undefined) next.askEmail = b.askEmail === true;
+  if (b.capacity !== undefined) {
+    const n = Number(b.capacity);
+    if (!Number.isInteger(n) || n < 1 || n > APPLY_CAPACITY_MAX) throw new HttpError(400, `定員は 1〜${APPLY_CAPACITY_MAX} 枚にしてください`);
+    next.capacity = n;
+  }
+  if (b.pass !== undefined) {
+    const pass = normalizePass(b.pass);
+    if (pass.length > APPLY_PASS_MAX) throw new HttpError(400, `合言葉は ${APPLY_PASS_MAX} 文字までにしてください`);
+    if (pass) next.passKey = pinKey(`apply:${pass}`, await secret());
+    else delete next.passKey;
+  }
+  // 定員を決めないと受け付けられない (だれでも開けるページなので、取られすぎないように)
+  if (next.open && next.capacity < 1) throw new HttpError(400, '申し込みを受け付けるには、定員を決めてください');
+  return next;
 }
 
 /** イベント機能より前のチケット (eventId なし) は、イベント名が同じならそのイベントのものとして扱う */
@@ -227,6 +276,7 @@ async function adminRoute(event: APIGatewayProxyEventV2WithJWTAuthorizer, sub: s
         next.status = b.status;
       }
       if (b.mail !== undefined) next.mail = parseMail(b.mail, true);
+      if (b.apply !== undefined) next.apply = await parseApply(b.apply, cur?.apply);
 
       let newPinKey: string | undefined;
       if (b.staffPin !== undefined) {
@@ -271,6 +321,7 @@ async function adminRoute(event: APIGatewayProxyEventV2WithJWTAuthorizer, sub: s
         usedAt: null,
         usedBy: null,
         emailedAt: null,
+        source: 'admin',
       };
       await db.putTicket(ticket);
       return json(201, ticket);
@@ -316,6 +367,15 @@ const FAIL_WINDOW = 10 * 60_000;
 const FAIL_LIMIT = 10;
 const failures = new Map<string, number[]>();
 
+/** 同じ送り元からの回数を数える (Lambda の中だけ)。limit 回を超えたら true */
+function tooMany(map: Map<string, number[]>, ip: string, limit: number, add: boolean): boolean {
+  const now = Date.now();
+  const recent = (map.get(ip) ?? []).filter((t) => now - t < FAIL_WINDOW);
+  if (add) recent.push(now);
+  map.set(ip, recent);
+  return recent.length > limit;
+}
+
 async function requireStaff(event: APIGatewayProxyEventV2): Promise<db.StoredEvent> {
   const ip = event.requestContext.http?.sourceIp ?? 'unknown';
   const now = Date.now();
@@ -340,6 +400,30 @@ async function staffRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProx
   const ev = await requireStaff(event);
   if (event.routeKey === 'POST /staff/session') {
     return json(200, { eventId: ev.id, eventName: ev.name, eventDate: ev.date } satisfies StaffSession);
+  }
+
+  // 裏メニュー: 入場の状況 (氏名・状態だけ。メールアドレス・メモは返さない)
+  if (event.routeKey === 'POST /staff/tickets') {
+    const mine = (await db.listTickets()).filter((t) => belongsTo(t, ev));
+    const tickets: StaffTicket[] = mine.map((t) => ({
+      id: t.id,
+      holderName: t.holderName,
+      status: t.status,
+      usedAt: t.usedAt ?? null,
+      usedBy: t.usedBy ?? null,
+      source: t.source === 'apply' ? 'apply' : 'admin',
+      issuedAt: t.issuedAt,
+    }));
+    return json(200, { total: tickets.length, used: tickets.filter((t) => t.status === 'used').length, tickets } satisfies StaffTickets);
+  }
+
+  // 裏メニュー: 着券の取り消し (間違えて読んだとき)
+  if (event.routeKey === 'POST /staff/undo') {
+    const id = extractTicketId(parseBody(event).ticket);
+    const found = isTicketId(id) ? await db.getTicket(id) : null;
+    if (!found || !belongsTo(found, ev)) throw new HttpError(404, 'このイベントのチケットではありません');
+    if (!(await db.undoCheckIn(id))) throw new HttpError(409, 'このチケットはまだ入場していません');
+    return json(200, { ok: true });
   }
 
   const b = parseBody(event);
@@ -382,9 +466,84 @@ async function publicRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayPro
   return json(200, body);
 }
 
+// ---------- 申し込み (ログインなし) ----------
+
+/** 申し込みの回数 (送り元ごと)。10 分に APPLY_LIMIT 枚まで。合言葉の間違いもここで数える */
+const APPLY_LIMIT = 5;
+const PASS_FAIL_LIMIT = 10;
+const applies = new Map<string, number[]>();
+const passFailures = new Map<string, number[]>();
+
+async function applyRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyStructuredResultV2> {
+  const id = (event.pathParameters?.id ?? '').toLowerCase();
+  const ev = isTicketId(id) ? await db.getEvent(id) : null;
+  // 申し込みを受け付けていないイベントは、あることも分からないようにする
+  if (!ev || !ev.apply?.open) throw new HttpError(404, '申し込みページが見つかりません。URL を確かめてください');
+  const a = ev.apply;
+  const taken = await db.appliedCount(ev.id);
+  const accepting = ev.status === 'open';
+
+  if (event.routeKey === 'GET /public/apply/{id}') {
+    const body: PublicApply = {
+      eventName: ev.name,
+      eventDate: ev.date,
+      open: accepting && taken < a.capacity,
+      full: taken >= a.capacity,
+      remaining: Math.max(0, a.capacity - taken),
+      needPass: !!a.passKey,
+      askEmail: a.askEmail,
+    };
+    return json(200, body);
+  }
+
+  // POST /public/apply/{id}
+  const ip = event.requestContext.http?.sourceIp ?? 'unknown';
+  if (!accepting) throw new HttpError(403, 'このイベントの受付は終了しました');
+  if (tooMany(passFailures, ip, PASS_FAIL_LIMIT - 1, false) || tooMany(applies, ip, APPLY_LIMIT - 1, false)) {
+    throw new HttpError(429, '申し込みが多すぎます。しばらく待ってからやり直してください');
+  }
+  const b = parseBody(event);
+  if (a.passKey && pinKey(`apply:${normalizePass(b.pass)}`, await secret()) !== a.passKey) {
+    tooMany(passFailures, ip, PASS_FAIL_LIMIT, true);
+    await new Promise((r) => setTimeout(r, 500));
+    throw new HttpError(401, '合言葉が違います');
+  }
+  const holderName = str(b.holderName, 60);
+  const email = str(b.email, 254);
+  if (!holderName) throw new HttpError(400, 'お名前を入力してください');
+  if (a.askEmail && !email) throw new HttpError(400, 'メールアドレスを入力してください');
+  if (email && !isEmail(email)) throw new HttpError(400, 'メールアドレスの形が正しくありません');
+
+  if (!(await db.takeSeat(ev.id, a.capacity))) throw new HttpError(409, '定員に達したため、申し込みを締め切りました');
+  tooMany(applies, ip, APPLY_LIMIT, true);
+  const ticket: Ticket = {
+    id: randomUUID(),
+    eventId: ev.id,
+    eventName: ev.name,
+    holderName,
+    email,
+    notes: '',
+    status: 'unused',
+    issuedAt: new Date().toISOString(),
+    issuedBy: '申し込み',
+    usedAt: null,
+    usedBy: null,
+    emailedAt: null,
+    source: 'apply',
+  };
+  try {
+    await db.putTicket(ticket);
+  } catch (e) {
+    await db.releaseSeat(ev.id);
+    throw e;
+  }
+  return json(201, { ticketId: ticket.id });
+}
+
 export async function handler(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyStructuredResultV2> {
   try {
     if (event.routeKey === 'GET /public/tickets/{id}') return await publicRoute(event);
+    if (event.routeKey.endsWith(' /public/apply/{id}')) return await applyRoute(event);
     if (event.routeKey.startsWith('POST /staff/')) return await staffRoute(event);
 
     const claims = (event as APIGatewayProxyEventV2WithJWTAuthorizer).requestContext.authorizer?.jwt?.claims;
@@ -407,5 +566,7 @@ export const resetForTest = () => {
   settingsCache = undefined;
   secretCache = undefined;
   failures.clear();
+  applies.clear();
+  passFailures.clear();
   nameCache.clear();
 };

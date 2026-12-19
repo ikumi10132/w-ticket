@@ -33,6 +33,22 @@ export interface EventItem {
   /** 発行した枚数・入場した枚数 */
   ticketCount: number;
   usedCount: number;
+  /** 申し込み (参加者が自分でチケットを取る)。apply.html?event=<id> */
+  apply: ApplySettings;
+  /** 申し込みで取られた枚数 (定員の確認に使う数) */
+  appliedCount: number;
+}
+
+/** 申し込みの設定 */
+export interface ApplySettings {
+  /** 受け付けるか */
+  open: boolean;
+  /** 定員 (1〜APPLY_CAPACITY_MAX)。この枚数まで申し込める */
+  capacity: number;
+  /** 合言葉があるか (合言葉そのものは返さない) */
+  hasPass: boolean;
+  /** メールアドレスを入れてもらうか (必須にする) */
+  askEmail: boolean;
 }
 
 export interface EventInput {
@@ -42,6 +58,8 @@ export interface EventInput {
   mail?: Partial<MailSettings>;
   /** 新しいスタッフ用 PIN (変えるときだけ送る) */
   staffPin?: string;
+  /** 申し込みの設定。pass は変えるときだけ送る ('' で合言葉なし) */
+  apply?: { open?: boolean; capacity?: number; askEmail?: boolean; pass?: string };
 }
 
 /** 管理者が見るチケット */
@@ -64,6 +82,8 @@ export interface Ticket {
   usedBy: string | null;
   /** 最後にメールで送った日時 */
   emailedAt: string | null;
+  /** apply = 参加者が申し込みページから取ったもの (古いチケットには無い = 管理者が発行) */
+  source?: 'admin' | 'apply';
 }
 
 /** POST /events/{id}/tickets */
@@ -80,6 +100,44 @@ export interface PublicTicket {
   holderName: string;
   status: TicketStatus;
   usedAt: string | null;
+}
+
+/** 申し込みページに見せるイベント */
+export interface PublicApply {
+  eventName: string;
+  eventDate: string;
+  /** 受け付けているか (イベントが終了・申し込みを止めた・満員なら false) */
+  open: boolean;
+  /** 満員 */
+  full: boolean;
+  /** 残りの枚数 */
+  remaining: number;
+  needPass: boolean;
+  askEmail: boolean;
+}
+
+/** POST /public/apply/{id} */
+export interface ApplyInput {
+  holderName: string;
+  email?: string;
+  pass?: string;
+}
+
+/** 裏メニュー (スタッフ) に見せるチケット。メールアドレス・メモは返さない */
+export interface StaffTicket {
+  id: string;
+  holderName: string;
+  status: TicketStatus;
+  usedAt: string | null;
+  usedBy: string | null;
+  source: 'admin' | 'apply';
+  issuedAt: string;
+}
+
+export interface StaffTickets {
+  total: number;
+  used: number;
+  tickets: StaffTicket[];
 }
 
 /** スキャナーが PIN で入ったときに返す、そのイベント */
@@ -109,6 +167,9 @@ export interface SettingsView {
 export interface SettingsInput {
   mail?: Partial<MailSettings>;
 }
+
+export const APPLY_CAPACITY_MAX = 1000;
+export const APPLY_PASS_MAX = 40;
 
 export const STAFF_PIN_MIN = 6;
 export const STAFF_PIN_MAX = 32;

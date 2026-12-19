@@ -8,6 +8,7 @@ import { formatDate, formatJst } from '../../../api/src/logic';
 import type { CheckinResult, StaffSession } from '../../../api/src/types';
 import { loadConfig } from '../shared/config';
 import { HttpError, request } from '../shared/http';
+import { StaffPanel } from './StaffPanel';
 import './scan.css';
 
 const KEY_PIN = 'wt.staff.pin';
@@ -19,6 +20,39 @@ const RESULT_MS = 2500;
 const SAME_CODE_MS = 6000;
 /** 読み取りに使う画像の幅 (大きすぎると古い端末で遅くなる) */
 const SCAN_WIDTH = 640;
+/** 裏メニュー: 画面の左右のはし (この幅の中) を、両方同時にこの時間押し続けると開く */
+const EDGE_PX = 56;
+const HOLD_MS = 800;
+
+/** 左右のはしを同時に長押ししたら onOpen (画面にボタンは出さない) */
+function useEdgeHold(enabled: boolean, onOpen: () => void) {
+  const open = useRef(onOpen);
+  open.current = onOpen;
+  useEffect(() => {
+    if (!enabled) return;
+    let timer: number | undefined;
+    const check = (e: TouchEvent) => {
+      const xs = Array.from(e.touches, (t) => t.clientX);
+      const both = xs.some((x) => x <= EDGE_PX) && xs.some((x) => x >= window.innerWidth - EDGE_PX);
+      if (both && timer === undefined) {
+        timer = window.setTimeout(() => {
+          timer = undefined;
+          navigator.vibrate?.(30);
+          open.current();
+        }, HOLD_MS);
+      } else if (!both && timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const opts = { passive: true } as const;
+    for (const t of ['touchstart', 'touchmove', 'touchend', 'touchcancel'] as const) window.addEventListener(t, check, opts);
+    return () => {
+      window.clearTimeout(timer);
+      for (const t of ['touchstart', 'touchmove', 'touchend', 'touchcancel'] as const) window.removeEventListener(t, check);
+    };
+  }, [enabled]);
+}
 
 type Shown = CheckinResult | { result: 'error'; message: string };
 
@@ -49,6 +83,9 @@ function Scanner() {
   const [status, setStatus] = useState('');
   const [shown, setShown] = useState<Shown | null>(null);
   const [event, setEvent] = useState<StaffSession | null>(savedEvent);
+  const [panelOpen, setPanelOpen] = useState(false);
+  const panelRef = useRef(false);
+  panelRef.current = panelOpen;
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -61,6 +98,7 @@ function Scanner() {
   const rejectPin = useCallback((e: unknown) => {
     forget();
     setEvent(null);
+    setPanelOpen(false);
     busy.current = false;
     setPinError(e instanceof HttpError && e.status === 401 ? 'PIN が変わりました。新しい PIN を入力してください' : (e as Error).message);
     setPinOpen(true);
@@ -136,7 +174,8 @@ function Scanner() {
     const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
     const tick = () => {
       const video = videoRef.current;
-      if (video && !busy.current && video.readyState === video.HAVE_ENOUGH_DATA && video.videoWidth) {
+      // 裏メニューを開いている間は読まない
+      if (video && !busy.current && !panelRef.current && video.readyState === video.HAVE_ENOUGH_DATA && video.videoWidth) {
         const scale = Math.min(1, SCAN_WIDTH / video.videoWidth);
         canvas.width = Math.round(video.videoWidth * scale);
         canvas.height = Math.round(video.videoHeight * scale);
@@ -158,6 +197,8 @@ function Scanner() {
   useEffect(() => {
     if (ready && !pinOpen) void startCamera();
   }, [ready, pinOpen, startCamera]);
+
+  useEdgeHold(ready && !pinOpen && !!event && !panelOpen && !manualOpen, () => setPanelOpen(true));
 
   return (
     <>
@@ -217,6 +258,19 @@ function Scanner() {
       )}
 
       {shown && <ResultOverlay r={shown} />}
+      {panelOpen && (
+        <StaffPanel
+          event={event}
+          pin={savedPin()}
+          operator={operator}
+          onClose={() => {
+            setPanelOpen(false);
+            // 閉じた直後に、まだ映っている QR を読み直さない
+            last.current.at = Date.now();
+          }}
+          onPinRejected={rejectPin}
+        />
+      )}
       {pinOpen && ready && (
         <PinDialog
           error={pinError}

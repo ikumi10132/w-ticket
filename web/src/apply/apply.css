@@ -1,0 +1,18 @@
+/* 申し込みページ。券面 (ticket.css) と同じ見た目に、入力欄を足す */
+.apply-form { display: flex; flex-direction: column; gap: 14px; }
+.apply-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.apply-form input {
+  font: inherit; font-size: 16px; color: var(--ink); padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--line); background: #fff; width: 100%;
+}
+.apply-form input:focus { outline: 2px solid var(--gold); outline-offset: 1px; }
+.apply-btn {
+  font: inherit; font-weight: 700; font-size: 16px; padding: 12px 20px; border-radius: 10px; border: 0;
+  background: var(--ink); color: var(--paper); cursor: pointer; margin-top: 4px;
+}
+.apply-btn:disabled { opacity: 0.5; cursor: default; }
+.apply-error { color: var(--danger); font-size: 14px; min-height: 1em; }
+.apply-note { font-size: 12px; color: var(--muted); line-height: 1.7; margin: 0; }
+.remaining { display: inline-block; padding: 4px 12px; border-radius: 100px; font-size: 13px; font-weight: 700; background: #fdf3e0; color: var(--gold); }
+.remaining.full { background: #fbeae9; color: var(--danger); }
+.mine-link { display: block; text-align: center; font-weight: 700; color: var(--ink); margin-top: 8px; }

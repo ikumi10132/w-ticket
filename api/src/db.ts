@@ -4,6 +4,7 @@
 // TICKET#<id>      TICKET      チケット (GSI1PK = TICKET、GSI1SK = 発行日時 で一覧を新しい順に出す)
 // EVENT#<id>       EVENT       イベント (GSI1PK = EVENT、GSI1SK = 作成日時)。スタッフ用 PIN はイベントごと
 // PIN#<pinKey>     PIN         PIN からイベントを引くための項目 (pinKey は PIN の HMAC。PIN そのものは置かない)
+// EVENT#<id>       APPLYCOUNT  申し込みで取られた枚数 (n)。定員を超えないように、条件付きで 1 ずつ足す
 // PINSECRET        PINSECRET   pinKey を作る秘密の鍵 (最初に使うときに作る)
 // SETTINGS         SETTINGS    アプリ共通の設定 (メールの既定の送信元)
 import { ConditionalCheckFailedException, DynamoDBClient } from '@aws-sdk/client-dynamodb';
@@ -91,6 +92,26 @@ export async function markEmailed(id: string, at: string): Promise<void> {
   );
 }
 
+/** 着券の取り消し。「使用済み」のときだけ「未使用」に戻す。戻せたら true */
+export async function undoCheckIn(id: string): Promise<boolean> {
+  try {
+    await doc.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: ticketKey(id),
+        UpdateExpression: 'SET #s = :unused, usedAt = :null, usedBy = :null',
+        ConditionExpression: 'attribute_exists(PK) AND #s = :used',
+        ExpressionAttributeNames: { '#s': 'status' },
+        ExpressionAttributeValues: { ':used': 'used', ':unused': 'unused', ':null': null },
+      }),
+    );
+    return true;
+  } catch (e) {
+    if (isConditionFailed(e)) return false;
+    throw e;
+  }
+}
+
 /**
  * 着券。「未使用」のときだけ「使用済み」にする (1 回の条件付き更新なので、2 台で同時に読んでも 1 回しか通らない)
  */
@@ -137,6 +158,8 @@ export interface StoredEvent {
   mail: MailSettings;
   pinKey?: string;
   pinUpdatedAt?: string;
+  /** 申し込みの設定。passKey は合言葉の HMAC (合言葉そのものは置かない) */
+  apply?: { open: boolean; capacity: number; askEmail: boolean; passKey?: string };
   createdAt: string;
   updatedAt: string;
   updatedBy: string;
@@ -199,6 +222,39 @@ export async function saveEvent(e: StoredEvent, opts: { create?: boolean; newPin
     }
     throw err;
   }
+}
+
+// ---------- 申し込みの枚数 ----------
+
+const countKey = (eventId: string) => ({ PK: `EVENT#${eventId}`, SK: 'APPLYCOUNT' });
+
+export async function appliedCount(eventId: string): Promise<number> {
+  const res = await doc.send(new GetCommand({ TableName: TABLE, Key: countKey(eventId) }));
+  return typeof res.Item?.n === 'number' ? res.Item.n : 0;
+}
+
+/** 申し込みの枠を 1 つ取る。定員に達していたら false (2 人が同時に申し込んでも定員を超えない) */
+export async function takeSeat(eventId: string, capacity: number): Promise<boolean> {
+  try {
+    await doc.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: countKey(eventId),
+        UpdateExpression: 'ADD n :one',
+        ConditionExpression: 'attribute_not_exists(n) OR n < :cap',
+        ExpressionAttributeValues: { ':one': 1, ':cap': capacity },
+      }),
+    );
+    return true;
+  } catch (e) {
+    if (isConditionFailed(e)) return false;
+    throw e;
+  }
+}
+
+/** 取った枠を返す (チケットを保存できなかったとき) */
+export async function releaseSeat(eventId: string): Promise<void> {
+  await doc.send(new UpdateCommand({ TableName: TABLE, Key: countKey(eventId), UpdateExpression: 'ADD n :one', ExpressionAttributeValues: { ':one': -1 } }));
 }
 
 /** PIN (の pinKey) からイベント ID */

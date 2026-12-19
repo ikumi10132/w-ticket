@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import type { APIGatewayProxyEventV2, APIGatewayProxyStructuredResultV2 } from 'aws-lambda';
-import type { CheckinResult, EventItem, PublicTicket, SettingsView, StaffSession, Ticket } from '../src/types.js';
+import type { CheckinResult, EventItem, PublicApply, PublicTicket, SettingsView, StaffSession, StaffTickets, Ticket } from '../src/types.js';
 import { sentMails, store } from './memory-db.js';
 
 process.env.TABLE_NAME = 'ticket';
@@ -229,4 +229,91 @@ test('メール: 共通の送信元に、イベントで入れた項目を重ね
 
   const noMail = await issue(ev.id);
   assert.equal((await call('POST /tickets/{id}/email', { claims: MEMBER, id: noMail.id })).status, 400);
+});
+
+// ---------- 申し込み ----------
+
+const openApply = (id: string, apply: Record<string, unknown>) => call<EventItem>('PUT /events/{id}', { claims: ADMIN, id, body: { apply } });
+
+test('申し込み: 受け付けていないイベントは 404。定員なしでは受け付けられない', async () => {
+  const ev = await newEvent();
+  assert.equal((await call('GET /public/apply/{id}', { id: ev.id })).status, 404);
+  assert.equal((await openApply(ev.id, { open: true })).status, 400);
+  const r = await openApply(ev.id, { open: true, capacity: 2 });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.apply, { open: true, capacity: 2, hasPass: false, askEmail: false });
+  const page = await call<PublicApply>('GET /public/apply/{id}', { id: ev.id });
+  assert.equal(page.status, 200);
+  assert.deepEqual(page.body, { eventName: '夏祭り', eventDate: '2026-08-01', open: true, full: false, remaining: 2, needPass: false, askEmail: false });
+});
+
+test('申し込み: その場でチケットが出て、定員を超えると締め切る', async () => {
+  const ev = await newEvent();
+  await openApply(ev.id, { open: true, capacity: 2 });
+  const a = await call<{ ticketId: string }>('POST /public/apply/{id}', { id: ev.id, body: { holderName: '参加 一郎' } });
+  assert.equal(a.status, 201, a.body.message);
+  const pub = await call<PublicTicket>('GET /public/tickets/{id}', { id: a.body.ticketId });
+  assert.equal(pub.body.holderName, '参加 一郎');
+  assert.equal((await call('POST /public/apply/{id}', { id: ev.id, body: { holderName: '参加 二郎' } })).status, 201);
+  const full = await call<{ message: string }>('POST /public/apply/{id}', { id: ev.id, body: { holderName: '参加 三郎' } });
+  assert.equal(full.status, 409);
+  assert.equal((await call<PublicApply>('GET /public/apply/{id}', { id: ev.id })).body.full, true);
+  // 管理者の一覧では「申し込み」と分かる
+  const list = await call<Ticket[]>('GET /events/{id}/tickets', { claims: ADMIN, id: ev.id });
+  assert.deepEqual(list.body.map((t) => t.source).sort(), ['apply', 'apply']);
+  assert.equal((await call<EventItem[]>('GET /events', { claims: ADMIN })).body[0]!.appliedCount, 2);
+  // 申し込みのチケットもスキャナーで着券できる
+  const c = await call<CheckinResult>('POST /staff/checkin', { pin: PIN, body: { ticket: a.body.ticketId } });
+  assert.equal(c.body.result, 'ok');
+});
+
+test('申し込み: 合言葉・メール必須・終了したイベント', async () => {
+  const ev = await newEvent();
+  await openApply(ev.id, { open: true, capacity: 5, pass: 'ナツマツリ', askEmail: true });
+  assert.equal((await call<PublicApply>('GET /public/apply/{id}', { id: ev.id })).body.needPass, true);
+  assert.equal((await call('POST /public/apply/{id}', { id: ev.id, body: { holderName: 'a', email: 'a@example.com', pass: 'ちがう' } })).status, 401);
+  assert.equal((await call('POST /public/apply/{id}', { id: ev.id, body: { holderName: 'a', pass: 'ﾅﾂﾏﾂﾘ' } })).status, 400);
+  // 全角・半角、ひらがな・カタカナは区別しない
+  assert.equal((await call('POST /public/apply/{id}', { id: ev.id, body: { holderName: 'a', email: 'a@example.com', pass: 'ﾅﾂﾏﾂﾘ' } })).status, 201);
+  assert.equal((await call('POST /public/apply/{id}', { id: ev.id, body: { holderName: 'b', email: 'b@example.com', pass: 'なつまつり' } })).status, 201);
+  // 合言葉を外す
+  await openApply(ev.id, { pass: '' });
+  assert.equal((await call<PublicApply>('GET /public/apply/{id}', { id: ev.id })).body.needPass, false);
+  await call('PUT /events/{id}', { claims: ADMIN, id: ev.id, body: { status: 'closed' } });
+  assert.equal((await call<PublicApply>('GET /public/apply/{id}', { id: ev.id })).body.open, false);
+  assert.equal((await call('POST /public/apply/{id}', { id: ev.id, body: { holderName: 'b', email: 'b@example.com' } })).status, 403);
+});
+
+test('申し込み: 同じ送り元からの連続した申し込みは止める', async () => {
+  const ev = await newEvent();
+  await openApply(ev.id, { open: true, capacity: 100 });
+  for (let i = 0; i < 5; i++) assert.equal((await call('POST /public/apply/{id}', { id: ev.id, ip: '10.9.9.9', body: { holderName: `n${i}` } })).status, 201);
+  assert.equal((await call('POST /public/apply/{id}', { id: ev.id, ip: '10.9.9.9', body: { holderName: 'n5' } })).status, 429);
+});
+
+// ---------- 裏メニュー (スタッフ) ----------
+
+test('裏メニュー: 入場の数と一覧 (メール・メモは返さない)、着券の取り消し', async () => {
+  const ev = await newEvent();
+  const t1 = await issue(ev.id, { email: 'taro@example.com', notes: 'VIP' });
+  await issue(ev.id, { holderName: '佐藤 花子' });
+  const other = await newEvent({ name: '冬祭り', staffPin: 'other-pin-1' });
+  const t3 = await issue(other.id);
+  await call('POST /staff/checkin', { pin: PIN, body: { ticket: t1.id } });
+
+  const list = await call<StaffTickets>('POST /staff/tickets', { pin: PIN, body: {} });
+  assert.equal(list.status, 200);
+  assert.equal(list.body.total, 2);
+  assert.equal(list.body.used, 1);
+  assert.equal(JSON.stringify(list.body).includes('taro@example.com'), false);
+  assert.equal(JSON.stringify(list.body).includes('VIP'), false);
+
+  assert.equal((await call('POST /staff/undo', { pin: PIN, body: { ticket: t1.id } })).status, 200);
+  assert.equal((await call<StaffTickets>('POST /staff/tickets', { pin: PIN, body: {} })).body.used, 0);
+  // もう一度入場できる
+  assert.equal((await call<CheckinResult>('POST /staff/checkin', { pin: PIN, body: { ticket: t1.id } })).body.result, 'ok');
+  // 未入場のチケット・別のイベントのチケットは取り消せない。PIN がないと使えない
+  assert.equal((await call('POST /staff/undo', { pin: 'other-pin-1', body: { ticket: t1.id } })).status, 404);
+  assert.equal((await call('POST /staff/undo', { pin: 'other-pin-1', body: { ticket: t3.id } })).status, 409);
+  assert.equal((await call('POST /staff/tickets', { body: {} })).status, 401);
 });

@@ -46,16 +46,27 @@ function putAllowed(put: any): boolean {
     case 'UpdateCommand': {
       const cur = store.get(key(i.Key));
       const v = i.ExpressionAttributeValues;
-      const unusedOnly = String(i.ConditionExpression ?? '').includes('#s = :unused');
-      if (!cur || (unusedOnly && cur.status !== v[':unused'])) {
+      const cond = String(i.ConditionExpression ?? '');
+      const fail = (old?: Item) => {
         throw new ConditionalCheckFailedException({
           message: 'condition',
           $metadata: {},
-          Item: cur && i.ReturnValuesOnConditionCheckFailure === 'ALL_OLD' ? (marshall(cur) as any) : undefined,
+          Item: old && i.ReturnValuesOnConditionCheckFailure === 'ALL_OLD' ? (marshall(old) as any) : undefined,
         });
+      };
+      // 申し込みの枚数 (なければ作る)
+      if (i.UpdateExpression === 'ADD n :one') {
+        const n = typeof cur?.n === 'number' ? cur.n : 0;
+        if (cond.includes('n < :cap') && cur && n >= v[':cap']) fail();
+        store.set(key(i.Key), { ...i.Key, ...cur, n: n + v[':one'] });
+        return {};
       }
-      if (i.UpdateExpression.startsWith('SET #s')) Object.assign(cur, { status: v[':used'], usedAt: v[':at'], usedBy: v[':by'] });
-      if (i.UpdateExpression === 'SET emailedAt = :at') cur.emailedAt = v[':at'];
+      if (!cur) fail();
+      if (cond.includes('#s = :unused') && cur!.status !== v[':unused']) fail(cur);
+      if (cond.includes('#s = :used') && cur!.status !== v[':used']) fail(cur);
+      if (i.UpdateExpression === 'SET #s = :used, usedAt = :at, usedBy = :by') Object.assign(cur!, { status: v[':used'], usedAt: v[':at'], usedBy: v[':by'] });
+      if (i.UpdateExpression === 'SET #s = :unused, usedAt = :null, usedBy = :null') Object.assign(cur!, { status: 'unused', usedAt: null, usedBy: null });
+      if (i.UpdateExpression === 'SET emailedAt = :at') cur!.emailedAt = v[':at'];
       return { Attributes: structuredClone(cur) };
     }
     case 'QueryCommand': {
