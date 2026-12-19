@@ -137,3 +137,17 @@ button { font: inherit; color: inherit; }
 .tix-btn.primary { background: var(--ink); color: #fff; border-color: var(--ink); }
 .mine { margin-top: 14px; text-align: center; font-size: 14px; }
 .mine a { color: var(--ink); font-weight: 700; }
+
+/* ---- 締め切り・キャンセル待ち・キャンセル ---- */
+.rv-policy { margin: 14px 0 0; padding: 10px 14px; border-radius: 10px; background: var(--gold-soft); font-size: 13px; color: var(--text); }
+.rv-policy b { margin: 0 2px; }
+.slot.wait { border-style: dashed; }
+.slot.wait .slot-mark { color: var(--muted); }
+.slot.wait .slot-rest { color: var(--ink); font-weight: 700; }
+.rv-field .opt { margin-left: 6px; font-size: 11px; padding: 0 6px; border-radius: 4px; background: #e3e5eb; color: var(--muted); vertical-align: 1px; }
+.done-icon.wait { background: var(--gold); font-size: 28px; }
+.wait-pos { text-align: center; margin: 4px 0 6px; }
+.wait-pos b { font-size: 44px; color: var(--ink); margin: 0 4px; }
+.rv-btn.danger { background: none; color: var(--danger); border: 1.5px solid #f0c9c6; }
+.tix-btn.danger { color: var(--danger); }
+.rv-cancelled { font-size: 13px; color: var(--muted); margin-top: 6px; }

@@ -20,6 +20,10 @@
 //   GET  /public/booking/{id}        予約ページ (イベントの紹介・これからの回と残りの枚数)
 //   POST /public/booking/{id}        予約する (回と枚数を選ぶ。その場でチケットを枚数分発行する。回の定員まで)
 //   GET  /public/orders/{id}         予約の内容 (予約した人だけが知っている URL)
+//   POST /public/orders/{id}/cancel  予約をキャンセル (未使用のチケットだけ。締め切りまで)。空いた分はキャンセル待ちを繰り上げる
+//   POST /public/booking/{id}/wait   満席の回のキャンセル待ちに並ぶ
+//   GET  /public/waits/{id}          キャンセル待ちの状態 (何番目・繰り上がったか)
+//   POST /public/waits/{id}/cancel   キャンセル待ちをやめる
 import { randomUUID } from 'node:crypto';
 import type {
   APIGatewayProxyEventV2,
@@ -27,17 +31,19 @@ import type {
   APIGatewayProxyStructuredResultV2,
 } from 'aws-lambda';
 import * as db from './db.js';
-import { extractTicketId, formatSlot, groupsFromClaim, isAddressInDomain, isEmail, isTicketId, nowJst } from './logic.js';
-import { sendTicketMail } from './mail.js';
+import { extractTicketId, formatSlot, groupsFromClaim, isAddressInDomain, isEmail, isTicketId } from './logic.js';
+import { promotedMail, sendMail, sendTicketMail } from './mail.js';
 import { newPinSecret, pinKey } from './pin.js';
 import {
   BOOKING_PASS_MAX,
+  CLOSE_OPTIONS,
   ORDER_MAX,
   SLOT_CAPACITY_MAX,
   SLOTS_MAX,
   STAFF_PIN_MAX,
   STAFF_PIN_MIN,
   type CheckinParty,
+  type PublicWait,
   type CheckinResult,
   type EventItem,
   type BookingSettings,
@@ -149,7 +155,7 @@ function mailFor(e: db.StoredEvent | null, s: db.StoredSettings): MailSettings {
 
 // ---------- イベント ----------
 
-function eventView(e: db.StoredEvent, tickets: Ticket[] = []): EventItem {
+function eventView(e: db.StoredEvent, tickets: Ticket[] = [], waiting: Record<string, number> = {}): EventItem {
   const mine = tickets.filter((t) => belongsTo(t, e));
   return {
     id: e.id,
@@ -162,14 +168,26 @@ function eventView(e: db.StoredEvent, tickets: Ticket[] = []): EventItem {
     createdAt: e.createdAt,
     ticketCount: mine.length,
     usedCount: mine.filter((t) => t.status === 'used').length,
-    booking: bookingView(e, mine),
+    booking: bookingView(e, mine, waiting),
     bookedCount: mine.filter((t) => t.source === 'booking').length,
   };
 }
 
 const DEFAULT_MAX_PER_ORDER = 4;
 
-function bookingView(e: db.StoredEvent, mine: Ticket[]): BookingSettings {
+/** 回の始まり・締め切り (ミリ秒)。回の日時は日本時間 */
+const startMs = (s: Slot) => Date.parse(`${s.date}T${s.time}:00+09:00`);
+const closeMs = (s: Slot, bk: db.StoredBooking) => startMs(s) - (bk.closeMinutes ?? 0) * 60_000;
+
+/** 回ごとのキャンセル待ちの人数 */
+async function waitingCounts(e: db.StoredEvent): Promise<Record<string, number>> {
+  if (!e.booking?.slots.length) return {};
+  const out: Record<string, number> = {};
+  for (const q of await db.waitQueue(e.id)) out[q.slotId] = (out[q.slotId] ?? 0) + 1;
+  return out;
+}
+
+function bookingView(e: db.StoredEvent, mine: Ticket[], waiting: Record<string, number>): BookingSettings {
   const b = e.booking;
   return {
     open: !!b?.open,
@@ -178,7 +196,10 @@ function bookingView(e: db.StoredEvent, mine: Ticket[]): BookingSettings {
     maxPerOrder: b?.maxPerOrder ?? DEFAULT_MAX_PER_ORDER,
     hasPass: !!b?.passKey,
     askEmail: !!b?.askEmail,
-    slots: (b?.slots ?? []).map((s) => ({ ...s, booked: mine.filter((t) => t.slotId === s.id).length })),
+    closeMinutes: b?.closeMinutes ?? 0,
+    allowCancel: b?.allowCancel ?? true,
+    waitlist: !!b?.waitlist,
+    slots: (b?.slots ?? []).map((s) => ({ ...s, booked: mine.filter((t) => t.slotId === s.id).length, waiting: waiting[s.id] ?? 0 })),
   };
 }
 
@@ -220,6 +241,13 @@ async function parseBooking(v: unknown, eventId: string, cur: db.StoredEvent['bo
   const next: db.StoredBooking = { open: false, description: '', venue: '', maxPerOrder: DEFAULT_MAX_PER_ORDER, askEmail: false, slots: [], ...cur };
   if (b.open !== undefined) next.open = b.open === true;
   if (b.askEmail !== undefined) next.askEmail = b.askEmail === true;
+  if (b.allowCancel !== undefined) next.allowCancel = b.allowCancel === true;
+  if (b.waitlist !== undefined) next.waitlist = b.waitlist === true;
+  if (b.closeMinutes !== undefined) {
+    const m = Number(b.closeMinutes);
+    if (!CLOSE_OPTIONS.some((o) => o.minutes === m)) throw new HttpError(400, '締め切りの選び方が正しくありません');
+    next.closeMinutes = m;
+  }
   if (b.description !== undefined) next.description = str(b.description, 2000);
   if (b.venue !== undefined) next.venue = str(b.venue, 100);
   if (b.maxPerOrder !== undefined) {
@@ -309,7 +337,8 @@ async function adminRoute(event: APIGatewayProxyEventV2WithJWTAuthorizer, sub: s
   switch (event.routeKey) {
     case 'GET /events': {
       const [events, tickets] = await Promise.all([db.listEvents(), db.listTickets()]);
-      return json(200, events.map((e) => eventView(e, tickets)));
+      const waits = await Promise.all(events.map(waitingCounts));
+      return json(200, events.map((e, i) => eventView(e, tickets, waits[i])));
     }
 
     case 'POST /events':
@@ -343,8 +372,10 @@ async function adminRoute(event: APIGatewayProxyEventV2WithJWTAuthorizer, sub: s
         throw e;
       }
       if (newPinKey) next.pinKey = newPinKey;
+      // 定員を増やした・回を足したときは、キャンセル待ちを繰り上げる
+      if (!create && next.booking) for (const s of next.booking.slots) await promoteWaitlist(next, s);
       const tickets = create ? [] : await db.listTickets();
-      return json(create ? 201 : 200, eventView(next, tickets));
+      return json(create ? 201 : 200, eventView(next, tickets, await waitingCounts(next)));
     }
 
     case 'GET /events/{id}/tickets': {
@@ -567,35 +598,10 @@ const PASS_FAIL_LIMIT = 10;
 const bookings = new Map<string, number[]>();
 const passFailures = new Map<string, number[]>();
 
-async function bookingRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyStructuredResultV2> {
-  const id = (event.pathParameters?.id ?? '').toLowerCase();
-  const ev = isTicketId(id) ? await db.getEvent(id) : null;
-  // 予約を受け付けていないイベントは、あることも分からないようにする
-  if (!ev || !ev.booking?.open) throw new HttpError(404, '予約ページが見つかりません。URL を確かめてください');
-  const bk = ev.booking;
-  const accepting = ev.status === 'open';
-  const now = nowJst();
-  const upcoming = bk.slots.filter((s) => `${s.date}T${s.time}` > now);
-
-  if (event.routeKey === 'GET /public/booking/{id}') {
-    const counts = await db.slotCounts(ev.id);
-    const body: PublicBooking = {
-      eventName: ev.name,
-      eventDate: ev.date,
-      venue: bk.venue,
-      description: bk.description,
-      open: accepting,
-      needPass: !!bk.passKey,
-      askEmail: bk.askEmail,
-      maxPerOrder: bk.maxPerOrder,
-      slots: upcoming.map((s) => ({ id: s.id, date: s.date, time: s.time, capacity: s.capacity, remaining: Math.max(0, s.capacity - (counts[s.id] ?? 0)) })),
-    };
-    return json(200, body);
-  }
-
-  // POST /public/booking/{id}
+/** 送り元の確かめ (合言葉・回数) と、予約・キャンセル待ちの入力のチェック */
+async function readBookingInput(event: APIGatewayProxyEventV2, ev: db.StoredEvent, bk: db.StoredBooking) {
   const ip = event.requestContext.http?.sourceIp ?? 'unknown';
-  if (!accepting) throw new HttpError(403, 'このイベントの受付は終了しました');
+  if (ev.status !== 'open') throw new HttpError(403, 'このイベントの受付は終了しました');
   if (tooMany(passFailures, ip, PASS_FAIL_LIMIT - 1, false) || tooMany(bookings, ip, BOOK_LIMIT - 1, false)) {
     throw new HttpError(429, '予約が多すぎます。しばらく待ってからやり直してください');
   }
@@ -605,8 +611,8 @@ async function bookingRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayPr
     await new Promise((r) => setTimeout(r, 500));
     throw new HttpError(401, '合言葉が違います');
   }
-  const slot = upcoming.find((s) => s.id === b.slotId);
-  if (!slot) throw new HttpError(400, 'この回は予約できません (始まったか、なくなりました)。ほかの回を選んでください');
+  const slot = bk.slots.find((s) => s.id === b.slotId);
+  if (!slot || Date.now() >= closeMs(slot, bk)) throw new HttpError(400, 'この回の受付は締め切りました。ほかの回を選んでください');
   const qty = Number(b.quantity);
   if (!Number.isInteger(qty) || qty < 1 || qty > bk.maxPerOrder) throw new HttpError(400, `枚数は 1〜${bk.maxPerOrder} 枚で選んでください`);
   const holderName = str(b.holderName, 60);
@@ -614,11 +620,11 @@ async function bookingRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayPr
   if (!holderName) throw new HttpError(400, 'お名前を入力してください');
   if (bk.askEmail && !email) throw new HttpError(400, 'メールアドレスを入力してください');
   if (email && !isEmail(email)) throw new HttpError(400, 'メールアドレスの形が正しくありません');
+  return { ip, slot, qty, holderName, email };
+}
 
-  if (!(await db.takeSeats(ev.id, slot.id, qty, slot.capacity))) {
-    throw new HttpError(409, `${formatSlot(slot.date, slot.time)} の回は残りが足りません。枚数を減らすか、ほかの回を選んでください`);
-  }
-  tooMany(bookings, ip, BOOK_LIMIT, true);
+/** 枠を取ったあとで、チケットを枚数分と予約を作る */
+async function createOrder(ev: db.StoredEvent, slot: Slot, qty: number, holderName: string, email: string, waitId?: string): Promise<string> {
   const issuedAt = new Date().toISOString();
   const orderId = randomUUID();
   const tickets: Ticket[] = Array.from({ length: qty }, (_, i) => ({
@@ -630,7 +636,7 @@ async function bookingRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayPr
     notes: '',
     status: 'unused',
     issuedAt,
-    issuedBy: `予約 ${orderNo(orderId)}`,
+    issuedBy: `${waitId ? 'キャンセル待ち' : '予約'} ${orderNo(orderId)}`,
     usedAt: null,
     usedBy: null,
     emailedAt: null,
@@ -644,12 +650,106 @@ async function bookingRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayPr
   }));
   try {
     for (const t of tickets) await db.putTicket(t);
-    await db.putOrder({ id: orderId, eventId: ev.id, slotId: slot.id, holderName, email, ticketIds: tickets.map((t) => t.id), createdAt: issuedAt });
+    await db.putOrder({ id: orderId, eventId: ev.id, slotId: slot.id, holderName, email, ticketIds: tickets.map((t) => t.id), createdAt: issuedAt, ...(waitId && { waitId }) });
   } catch (e) {
     await db.releaseSeats(ev.id, slot.id, qty);
     throw e;
   }
-  return json(201, { orderId });
+  return orderId;
+}
+
+async function bookingRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyStructuredResultV2> {
+  const id = (event.pathParameters?.id ?? '').toLowerCase();
+  const ev = isTicketId(id) ? await db.getEvent(id) : null;
+  // 予約を受け付けていないイベントは、あることも分からないようにする
+  if (!ev || !ev.booking?.open) throw new HttpError(404, '予約ページが見つかりません。URL を確かめてください');
+  const bk = ev.booking;
+  const now = Date.now();
+
+  if (event.routeKey === 'GET /public/booking/{id}') {
+    const [counts, waiting] = await Promise.all([db.slotCounts(ev.id), bk.waitlist ? waitingCounts(ev) : Promise.resolve({} as Record<string, number>)]);
+    const body: PublicBooking = {
+      eventName: ev.name,
+      eventDate: ev.date,
+      venue: bk.venue,
+      description: bk.description,
+      open: ev.status === 'open',
+      needPass: !!bk.passKey,
+      askEmail: bk.askEmail,
+      maxPerOrder: bk.maxPerOrder,
+      closeMinutes: bk.closeMinutes ?? 0,
+      allowCancel: bk.allowCancel ?? true,
+      waitlist: !!bk.waitlist,
+      // 始まった回は出さない。締め切った回は「受付終了」で出す
+      slots: bk.slots
+        .filter((s) => startMs(s) > now)
+        .map((s) => ({
+          id: s.id,
+          date: s.date,
+          time: s.time,
+          capacity: s.capacity,
+          remaining: Math.max(0, s.capacity - (counts[s.id] ?? 0)),
+          closed: now >= closeMs(s, bk),
+          closesAt: new Date(closeMs(s, bk)).toISOString(),
+          waiting: waiting[s.id] ?? 0,
+        })),
+    };
+    return json(200, body);
+  }
+
+  const { ip, slot, qty, holderName, email } = await readBookingInput(event, ev, bk);
+
+  // POST /public/booking/{id}/wait: キャンセル待ちに並ぶ (今は取れないときだけ)
+  if (event.routeKey === 'POST /public/booking/{id}/wait') {
+    if (!bk.waitlist) throw new HttpError(400, 'このイベントはキャンセル待ちを受け付けていません');
+    const left = slot.capacity - ((await db.slotCounts(ev.id))[slot.id] ?? 0);
+    if (left >= qty) throw new HttpError(409, 'この回はまだ空きがあります。そのまま予約してください');
+    if ((await db.waitQueue(ev.id, slot.id)).length >= WAIT_MAX) throw new HttpError(409, 'この回のキャンセル待ちはいっぱいです');
+    tooMany(bookings, ip, BOOK_LIMIT, true);
+    const w: db.StoredWait = { id: randomUUID(), eventId: ev.id, slotId: slot.id, holderName, email, quantity: qty, status: 'waiting', createdAt: new Date().toISOString() };
+    await db.putWait(w);
+    return json(201, { waitId: w.id });
+  }
+
+  // POST /public/booking/{id}
+  if (!(await db.takeSeats(ev.id, slot.id, qty, slot.capacity))) {
+    throw new HttpError(409, `${formatSlot(slot.date, slot.time)} の回は残りが足りません。枚数を減らすか、ほかの回を選んでください`);
+  }
+  tooMany(bookings, ip, BOOK_LIMIT, true);
+  return json(201, { orderId: await createOrder(ev, slot, qty, holderName, email) });
+}
+
+/** 1 つの回に並べるキャンセル待ちの組の数 */
+const WAIT_MAX = 200;
+
+/**
+ * 空いた枠に、キャンセル待ちを先に並んだ順に繰り上げる (入る枚数の人だけ。入らない人はそのまま待つ)。
+ * 締め切りを過ぎた回・終了したイベントでは繰り上げない。メールを入れた人にだけお知らせを 1 通送る
+ */
+async function promoteWaitlist(ev: db.StoredEvent, slot: Slot): Promise<void> {
+  const bk = ev.booking;
+  if (!bk || ev.status !== 'open' || Date.now() >= closeMs(slot, bk)) return;
+  const queue = await db.waitQueue(ev.id, slot.id);
+  for (const q of queue) {
+    const w = await db.getWait(q.waitId);
+    if (!w || w.status !== 'waiting') continue;
+    if (!(await db.takeSeats(ev.id, slot.id, w.quantity, slot.capacity))) continue;
+    // 同時に繰り上げても二重にならないように、先に印を付ける
+    if (!(await db.claimWait(w.id))) {
+      await db.releaseSeats(ev.id, slot.id, w.quantity);
+      continue;
+    }
+    const orderId = await createOrder(ev, slot, w.quantity, w.holderName, w.email, w.id);
+    await db.finishWait({ ...w, status: 'promoted', orderId });
+    if (w.email && MAIL_ENABLED) {
+      try {
+        const m = promotedMail({ holderName: w.holderName, eventName: ev.name, slot: formatSlot(slot.date, slot.time), quantity: w.quantity, orderId }, mailFor(ev, await settings()), SITE_URL);
+        await sendMail(w.email, m, mailFor(ev, await settings()));
+      } catch (e) {
+        console.error('promoted mail', (e as Error).name, (e as Error).message);
+      }
+    }
+  }
 }
 
 /** 予約番号 (画面に出す短いもの)。URL の orderId そのものは長い乱数 */
@@ -657,21 +757,82 @@ const orderNo = (orderId: string) => orderId.replace(/-/g, '').slice(0, 8).toUpp
 
 async function orderRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyStructuredResultV2> {
   const id = (event.pathParameters?.id ?? '').toLowerCase();
-  const o = isTicketId(id) ? await db.getOrder(id) : null;
+  let o = isTicketId(id) ? await db.getOrder(id) : null;
   if (!o) throw new HttpError(404, '予約が見つかりません。URL を確かめてください');
   const ev = await db.getEvent(o.eventId);
+  const bk = ev?.booking;
+  const slot = bk?.slots.find((s) => s.id === o!.slotId);
+  const canCancel = !!(ev && bk && slot && ev.status === 'open' && (bk.allowCancel ?? true) && Date.now() < closeMs(slot, bk));
+
+  if (event.routeKey === 'POST /public/orders/{id}/cancel') {
+    if (!canCancel || !ev || !slot) throw new HttpError(403, 'この予約は、もうキャンセルできません (締め切りを過ぎたか、キャンセルを受け付けていません)');
+    const want = parseBody(event).tickets;
+    const targets = Array.isArray(want) ? o.ticketIds.filter((t) => want.includes(t)) : o.ticketIds;
+    let n = 0;
+    const left: string[] = [];
+    for (const t of o.ticketIds) {
+      if (targets.includes(t) && (await db.deleteUnusedTicket(t))) n++;
+      else left.push(t);
+    }
+    if (!n) throw new HttpError(409, 'キャンセルできるチケットがありません (入場済みのチケットはキャンセルできません)');
+    await db.releaseSeats(ev.id, slot.id, n);
+    o = { ...o, ticketIds: left, cancelled: (o.cancelled ?? 0) + n, cancelledAt: new Date().toISOString() };
+    await db.saveOrder(o);
+    await promoteWaitlist(ev, slot);
+  }
+
   const tickets = (await Promise.all(o.ticketIds.map((t) => db.getTicket(t)))).filter((t): t is Ticket => !!t);
   const first = tickets[0];
   const body: PublicOrder = {
     orderNo: orderNo(o.id),
     eventName: ev?.name ?? first?.eventName ?? '',
-    venue: ev?.booking?.venue ?? '',
-    slotDate: first?.slotDate ?? '',
-    slotTime: first?.slotTime ?? '',
+    venue: bk?.venue ?? '',
+    slotDate: slot?.date ?? first?.slotDate ?? '',
+    slotTime: slot?.time ?? first?.slotTime ?? '',
     holderName: o.holderName,
     quantity: o.ticketIds.length,
     createdAt: o.createdAt,
     tickets: tickets.map((t) => ({ id: t.id, seq: t.seq ?? 1, status: t.status, usedAt: t.usedAt ?? null })).sort((a, b) => a.seq - b.seq),
+    cancelled: o.cancelled ?? 0,
+    canCancel: canCancel && tickets.some((t) => t.status === 'unused'),
+    closesAt: slot && bk ? new Date(closeMs(slot, bk)).toISOString() : '',
+  };
+  return json(200, body);
+}
+
+async function waitRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyStructuredResultV2> {
+  const id = (event.pathParameters?.id ?? '').toLowerCase();
+  let w = isTicketId(id) ? await db.getWait(id) : null;
+  if (!w) throw new HttpError(404, 'キャンセル待ちが見つかりません。URL を確かめてください');
+  const ev = await db.getEvent(w.eventId);
+  const bk = ev?.booking;
+  const slot = bk?.slots.find((s) => s.id === w!.slotId);
+  const live = !!(ev && bk && slot && ev.status === 'open' && Date.now() < closeMs(slot, bk));
+
+  if (event.routeKey === 'POST /public/waits/{id}/cancel') {
+    if (w.status !== 'waiting') throw new HttpError(409, w.status === 'promoted' ? 'もう繰り上がって予約が取れています。やめるときは予約の内容のページでキャンセルしてください' : 'このキャンセル待ちはもう終わっています');
+    w = { ...w, status: 'cancelled' };
+    await db.finishWait(w);
+  }
+
+  let position = 0;
+  if (w.status === 'waiting' && live) {
+    const queue = await db.waitQueue(w.eventId, w.slotId);
+    position = queue.findIndex((q) => q.waitId === w!.id) + 1;
+  }
+  const body: PublicWait = {
+    eventName: ev?.name ?? '',
+    venue: bk?.venue ?? '',
+    slotDate: slot?.date ?? '',
+    slotTime: slot?.time ?? '',
+    holderName: w.holderName,
+    quantity: w.quantity,
+    status: w.status === 'waiting' && !live ? 'expired' : w.status === 'promoting' ? 'waiting' : w.status,
+    position,
+    orderId: w.orderId ?? null,
+    createdAt: w.createdAt,
+    closesAt: slot && bk ? new Date(closeMs(slot, bk)).toISOString() : '',
+    notify: !!w.email,
   };
   return json(200, body);
 }
@@ -679,8 +840,9 @@ async function orderRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProx
 export async function handler(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyStructuredResultV2> {
   try {
     if (event.routeKey === 'GET /public/tickets/{id}') return await publicRoute(event);
-    if (event.routeKey.endsWith(' /public/booking/{id}')) return await bookingRoute(event);
-    if (event.routeKey === 'GET /public/orders/{id}') return await orderRoute(event);
+    if (event.routeKey.includes(' /public/booking/{id}')) return await bookingRoute(event);
+    if (event.routeKey.includes(' /public/orders/{id}')) return await orderRoute(event);
+    if (event.routeKey.includes(' /public/waits/{id}')) return await waitRoute(event);
     if (event.routeKey.startsWith('POST /staff/')) return await staffRoute(event);
 
     const claims = (event as APIGatewayProxyEventV2WithJWTAuthorizer).requestContext.authorizer?.jwt?.claims;

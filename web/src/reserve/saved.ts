@@ -1,6 +1,8 @@
 // この端末で予約したものの控え (予約の内容のページの URL を忘れても開けるように)。localStorage だけに置く
 export interface SavedOrder {
+  /** 予約なら予約 ID、キャンセル待ちなら待ちの ID */
   orderId: string;
+  kind?: 'order' | 'wait';
   eventId: string;
   eventName: string;
   slot: string;
@@ -28,3 +30,5 @@ export function saveOrder(o: SavedOrder) {
 }
 
 export const orderPath = (orderId: string) => `/order.html?order=${encodeURIComponent(orderId)}`;
+export const waitPath = (waitId: string) => `/order.html?wait=${encodeURIComponent(waitId)}`;
+export const savedPath = (o: SavedOrder) => (o.kind === 'wait' ? waitPath(o.orderId) : orderPath(o.orderId));

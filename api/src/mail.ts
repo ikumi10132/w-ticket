@@ -52,3 +52,33 @@ export async function sendTicketMail(t: Ticket, eventDate: string, mail: MailSet
     }),
   );
 }
+
+/** キャンセル待ちから繰り上がったお知らせ (並んだ人が入れたアドレスにだけ、繰り上がったときに 1 通) */
+export function promotedMail(p: { holderName: string; eventName: string; slot: string; quantity: number; orderId: string }, mail: MailSettings, siteUrl: string) {
+  const lines = [
+    `${p.holderName} 様`,
+    '',
+    `${p.eventName} のキャンセル待ちから、ご予約が取れました。`,
+    `日時: ${p.slot}`,
+    `枚数: ${p.quantity} 枚`,
+    '',
+    '下記の URL で予約の内容とチケットを確認できます。当日は会場の受付で QR コードをご提示ください。',
+    '',
+    `${siteUrl.replace(/\/+$/, '')}/order.html?order=${p.orderId}`,
+    '',
+    '※ この URL はご本人以外に共有しないでください。',
+  ];
+  if (mail.footer.trim()) lines.push('', mail.footer.trim());
+  return { subject: `【${p.eventName}】キャンセル待ちからご予約が取れました`, body: lines.join('\n') };
+}
+
+export async function sendMail(to: string, m: { subject: string; body: string }, mail: MailSettings): Promise<void> {
+  await ses.send(
+    new SendEmailCommand({
+      FromEmailAddress: fromHeader(mail),
+      Destination: { ToAddresses: [to] },
+      ReplyToAddresses: mail.replyTo ? [mail.replyTo] : undefined,
+      Content: { Simple: { Subject: { Data: m.subject, Charset: 'UTF-8' }, Body: { Text: { Data: m.body, Charset: 'UTF-8' } } } },
+    }),
+  );
+}

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import type { APIGatewayProxyEventV2, APIGatewayProxyStructuredResultV2 } from 'aws-lambda';
-import type { CheckinResult, EventItem, PublicBooking, PublicOrder, PublicTicket, SettingsView, StaffSession, StaffTickets, Ticket } from '../src/types.js';
+import type { CheckinResult, EventItem, PublicBooking, PublicOrder, PublicTicket, PublicWait, SettingsView, StaffSession, StaffTickets, Ticket } from '../src/types.js';
 import { sentMails, store } from './memory-db.js';
 
 process.env.TABLE_NAME = 'ticket';
@@ -381,4 +381,100 @@ test('管理画面: 入場の状態を手で直す (入場にする・取り消�
   assert.equal((await call('POST /tickets/{id}/status', { claims: MEMBER, id: t.id, body: { status: 'unused' } })).status, 409);
   assert.equal((await call('POST /tickets/{id}/status', { claims: MEMBER, id: t.id, body: { status: 'x' } })).status, 400);
   assert.equal((await call('POST /tickets/{id}/status', { claims: OTHER, id: t.id, body: { status: 'used' } })).status, 403);
+});
+
+const cancel = (orderId: string, tickets?: string[]) => call<PublicOrder>('POST /public/orders/{id}/cancel', { id: orderId, body: tickets ? { tickets } : {} });
+const getOrder = (orderId: string) => call<PublicOrder>('GET /public/orders/{id}', { id: orderId });
+/** 今から minutes 分後の回 (日本時間) */
+function slotIn(id: string, minutes: number, capacity = 10) {
+  const d = new Date(Date.now() + minutes * 60_000 + 9 * 3600_000);
+  return { id, date: d.toISOString().slice(0, 10), time: d.toISOString().slice(11, 16), capacity };
+}
+
+test('キャンセル: 1 枚ずつ・全部。入場済みは残る。空いた枠はまた予約できる', async () => {
+  const ev = await newEvent();
+  await setBooking(ev.id, { open: true, slots: [{ id: 's1', date: '2099-01-10', time: '13:00', capacity: 3 }] });
+  const r = await book(ev.id, { slotId: 's1', quantity: 3 });
+  const o = (await getOrder(r.body.orderId)).body;
+  assert.equal(o.canCancel, true);
+  const [t1, t2, t3] = o.tickets;
+  // 1 枚だけキャンセル
+  const c1 = await cancel(r.body.orderId, [t3!.id]);
+  assert.equal(c1.status, 200, c1.body.message);
+  assert.deepEqual([c1.body.quantity, c1.body.cancelled], [2, 1]);
+  assert.equal((await call('GET /public/tickets/{id}', { id: t3!.id })).status, 404);
+  // 空いた 1 枚は別の人が取れる
+  assert.equal((await book(ev.id, { slotId: 's1', quantity: 1 })).status, 201);
+  // 1 枚入場してから全部キャンセル → 入場済みは残る
+  await call('POST /staff/checkin', { pin: PIN, body: { ticket: t1!.id } });
+  const c2 = await cancel(r.body.orderId);
+  assert.deepEqual([c2.body.quantity, c2.body.cancelled, c2.body.canCancel], [1, 2, false]);
+  assert.equal(c2.body.tickets[0]!.id, t1!.id);
+  assert.equal((await cancel(r.body.orderId)).status, 409);
+  void t2;
+  // 自分でキャンセルさせない設定
+  await setBooking(ev.id, { allowCancel: false });
+  const r2 = await book(ev.id, { slotId: 's1', quantity: 1 });
+  assert.equal((await getOrder(r2.body.orderId)).body.canCancel, false);
+  assert.equal((await cancel(r2.body.orderId)).status, 403);
+});
+
+test('締め切り: 開始の何分前で予約・キャンセルを止める。締め切った回は「受付終了」で出る', async () => {
+  const ev = await newEvent();
+  const soon = slotIn('soon', 30);
+  const later = slotIn('later', 600);
+  assert.equal((await setBooking(ev.id, { closeMinutes: 45 })).status, 400);
+  await setBooking(ev.id, { open: true, closeMinutes: 60, slots: [soon, later] });
+  const page = await call<PublicBooking>('GET /public/booking/{id}', { id: ev.id });
+  assert.deepEqual(page.body.slots.map((s) => [s.id, s.closed]), [['soon', true], ['later', false]]);
+  assert.equal(page.body.closeMinutes, 60);
+  assert.equal((await book(ev.id, { slotId: 'soon', quantity: 1 })).status, 400);
+  const r = await book(ev.id, { slotId: 'later', quantity: 1 });
+  assert.equal(r.status, 201);
+  // 締め切りを延ばすと (前日まで) キャンセルもできなくなる
+  await setBooking(ev.id, { closeMinutes: 1440 });
+  assert.equal((await getOrder(r.body.orderId)).body.canCancel, false);
+  assert.equal((await cancel(r.body.orderId)).status, 403);
+});
+
+test('キャンセル待ち: 満席だけ並べる。空いたら先に並んだ順に (入る枚数の人を) 自動で繰り上げ、メールで知らせる', async () => {
+  const ev = await newEvent();
+  await setBooking(ev.id, { open: true, slots: [{ id: 's1', date: '2099-01-10', time: '13:00', capacity: 2 }] });
+  const wait = (body: Record<string, unknown>) => call<{ waitId: string }>('POST /public/booking/{id}/wait', { id: ev.id, body: { holderName: '待つ 人', quantity: 1, slotId: 's1', ...body } });
+  const getWait = (id: string) => call<PublicWait>('GET /public/waits/{id}', { id });
+  assert.equal((await wait({})).status, 400); // 受け付けていない
+  await setBooking(ev.id, { waitlist: true });
+  assert.equal((await wait({})).status, 409); // まだ空きがある
+  const full = await book(ev.id, { slotId: 's1', quantity: 2 });
+  const big = await wait({ holderName: '大勢', quantity: 2, email: 'big@example.com' });
+  await new Promise((r) => setTimeout(r, 3)); // 並んだ順が同じミリ秒にならないように
+  const small = await wait({ holderName: '一人', quantity: 1, email: 'one@example.com' });
+  assert.equal(big.status, 201, big.body.message);
+  assert.deepEqual([(await getWait(big.body.waitId)).body.position, (await getWait(small.body.waitId)).body.position], [1, 2]);
+  const page = await call<PublicBooking>('GET /public/booking/{id}', { id: ev.id });
+  assert.deepEqual([page.body.slots[0]!.remaining, page.body.slots[0]!.waiting], [0, 2]);
+  // 1 枚空いた → 2 枚待ちは入らないので、1 枚待ちが繰り上がる
+  sentMails.length = 0;
+  const o = (await getOrder(full.body.orderId)).body;
+  await cancel(full.body.orderId, [o.tickets[0]!.id]);
+  const s = (await getWait(small.body.waitId)).body;
+  assert.equal(s.status, 'promoted');
+  const promoted = (await getOrder(s.orderId!)).body;
+  assert.deepEqual([promoted.holderName, promoted.quantity], ['一人', 1]);
+  assert.equal(sentMails.length, 1);
+  assert.deepEqual((sentMails[0] as { Destination: { ToAddresses: string[] } }).Destination.ToAddresses, ['one@example.com']);
+  assert.match(JSON.stringify(sentMails[0]), new RegExp(`order\\.html\\?order=${s.orderId}`));
+  assert.deepEqual([(await getWait(big.body.waitId)).body.status, (await getWait(big.body.waitId)).body.position], ['waiting', 1]);
+  // 定員を増やすと、待っている人が繰り上がる
+  await setBooking(ev.id, { slots: [{ id: 's1', date: '2099-01-10', time: '13:00', capacity: 4 }] });
+  assert.equal((await getWait(big.body.waitId)).body.status, 'promoted');
+  const evs = await call<EventItem[]>('GET /events', { claims: ADMIN });
+  assert.deepEqual([evs.body[0]!.booking.slots[0]!.booked, evs.body[0]!.booking.slots[0]!.waiting], [4, 0]);
+  // 並ぶのをやめる
+  const w3 = await wait({ holderName: '三人目' });
+  assert.equal(w3.status, 201);
+  const stop = await call<PublicWait>('POST /public/waits/{id}/cancel', { id: w3.body.waitId });
+  assert.equal(stop.body.status, 'cancelled');
+  assert.equal((await call('POST /public/waits/{id}/cancel', { id: w3.body.waitId })).status, 409);
+  assert.equal((await call('POST /public/waits/{id}/cancel', { id: big.body.waitId })).status, 409);
 });

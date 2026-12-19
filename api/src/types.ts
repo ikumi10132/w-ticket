@@ -54,7 +54,19 @@ export interface Slot {
 /** 管理画面に見せる回 (予約された枚数つき) */
 export interface SlotView extends Slot {
   booked: number;
+  /** キャンセル待ちの人数 (組) */
+  waiting: number;
 }
+
+/** 締め切り (回の開始の何分前まで予約・キャンセルできるか) の選択肢 */
+export const CLOSE_OPTIONS: { minutes: number; label: string }[] = [
+  { minutes: 0, label: '開始まで' },
+  { minutes: 30, label: '開始 30 分前まで' },
+  { minutes: 60, label: '開始 1 時間前まで' },
+  { minutes: 180, label: '開始 3 時間前まで' },
+  { minutes: 1440, label: '前日の同じ時刻まで' },
+  { minutes: 2880, label: '2 日前の同じ時刻まで' },
+];
 
 /** 予約の設定 */
 export interface BookingSettings {
@@ -69,6 +81,12 @@ export interface BookingSettings {
   hasPass: boolean;
   /** メールアドレスを必須にする */
   askEmail: boolean;
+  /** 回の開始の何分前で予約・キャンセルを締め切るか (CLOSE_OPTIONS) */
+  closeMinutes: number;
+  /** 予約した人が自分でキャンセルできる */
+  allowCancel: boolean;
+  /** 満席の回にキャンセル待ちを受け付ける (空いたら先に並んだ人から自動で繰り上げ) */
+  waitlist: boolean;
   slots: SlotView[];
 }
 
@@ -80,7 +98,18 @@ export interface EventInput {
   /** 新しいスタッフ用 PIN (変えるときだけ送る) */
   staffPin?: string;
   /** 予約の設定。pass は変えるときだけ送る ('' で合言葉なし)。slots は全部を送る (置き換える) */
-  booking?: { open?: boolean; description?: string; venue?: string; maxPerOrder?: number; askEmail?: boolean; pass?: string; slots?: Slot[] };
+  booking?: {
+    open?: boolean;
+    description?: string;
+    venue?: string;
+    maxPerOrder?: number;
+    askEmail?: boolean;
+    pass?: string;
+    slots?: Slot[];
+    closeMinutes?: number;
+    allowCancel?: boolean;
+    waitlist?: boolean;
+  };
 }
 
 /** 管理者が見るチケット */
@@ -145,6 +174,12 @@ export interface PublicSlot {
   time: string;
   capacity: number;
   remaining: number;
+  /** 締め切りを過ぎた (まだ始まっていない) */
+  closed: boolean;
+  /** 締め切りの日時 (ISO) */
+  closesAt: string;
+  /** キャンセル待ちの人数 (組) */
+  waiting: number;
 }
 
 /** 予約ページに見せるイベント */
@@ -158,6 +193,9 @@ export interface PublicBooking {
   needPass: boolean;
   askEmail: boolean;
   maxPerOrder: number;
+  closeMinutes: number;
+  allowCancel: boolean;
+  waitlist: boolean;
   /** これから始まる回だけ (日時の順) */
   slots: PublicSlot[];
 }
@@ -182,6 +220,36 @@ export interface PublicOrder {
   quantity: number;
   createdAt: string;
   tickets: { id: string; seq: number; status: TicketStatus; usedAt: string | null }[];
+  /** キャンセルした枚数 */
+  cancelled: number;
+  /** 今キャンセルできるか (設定・締め切り・イベントの状態) */
+  canCancel: boolean;
+  /** キャンセル・予約の締め切り (ISO) */
+  closesAt: string;
+}
+
+/** POST /public/booking/{id}/wait (キャンセル待ちに並ぶ) */
+export type WaitInput = BookingInput;
+
+export type WaitStatus = 'waiting' | 'promoted' | 'cancelled' | 'expired';
+
+/** キャンセル待ちの状態 (並んだ人だけが知っている URL で見る) */
+export interface PublicWait {
+  eventName: string;
+  venue: string;
+  slotDate: string;
+  slotTime: string;
+  holderName: string;
+  quantity: number;
+  status: WaitStatus;
+  /** waiting のとき、自分より前に並んでいる組の数 + 1 */
+  position: number;
+  /** 繰り上がったときの予約 */
+  orderId: string | null;
+  createdAt: string;
+  closesAt: string;
+  /** 繰り上がったらメールで知らせるか */
+  notify: boolean;
 }
 
 /** 裏メニュー (スタッフ) に見せるチケット。メールアドレス・メモは返さない */

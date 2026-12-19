@@ -31,6 +31,15 @@ function putAllowed(put: any): boolean {
       store.set(key(i.Item), structuredClone(i.Item));
       return {};
     }
+    case 'DeleteCommand': {
+      const cur = store.get(key(i.Key));
+      const cond = String(i.ConditionExpression ?? '');
+      if (cond === '#s = :unused' && (!cur || cur.status !== i.ExpressionAttributeValues[':unused'])) {
+        throw new ConditionalCheckFailedException({ message: 'condition', $metadata: {} });
+      } else if (cond && cond !== '#s = :unused') throw new Error(`未対応の条件: ${cond}`);
+      store.delete(key(i.Key));
+      return {};
+    }
     case 'TransactWriteCommand': {
       // 全部の条件を先に確かめてから、まとめて書く
       const reasons = i.TransactItems.map((t: any) => ({ Code: !t.Put || putAllowed(t.Put) ? 'None' : 'ConditionalCheckFailed' }));
@@ -62,6 +71,11 @@ function putAllowed(put: any): boolean {
         return {};
       }
       if (!cur) fail();
+      if (i.UpdateExpression === 'SET #s = :to') {
+        if (cur!.status !== v[':from']) fail();
+        cur!.status = v[':to'];
+        return {};
+      }
       if (cond.includes('#s = :unused') && cur!.status !== v[':unused']) fail(cur);
       if (cond.includes('#s = :used') && cur!.status !== v[':used']) fail(cur);
       if (i.UpdateExpression === 'SET #s = :used, usedAt = :at, usedBy = :by') Object.assign(cur!, { status: v[':used'], usedAt: v[':at'], usedBy: v[':by'] });

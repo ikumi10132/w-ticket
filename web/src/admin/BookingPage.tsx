@@ -1,7 +1,7 @@
 // 予約: 使い方 (やること順のチェックリスト)、予約ページへのリンク・QR、予約の設定 (回の編集)
 import { useEffect, useState, type ReactNode } from 'react';
 import { formatSlot } from '../../../api/src/logic';
-import { BOOKING_PASS_MAX, ORDER_MAX, SLOT_CAPACITY_MAX, SLOTS_MAX, type EventInput } from '../../../api/src/types';
+import { BOOKING_PASS_MAX, CLOSE_OPTIONS, ORDER_MAX, SLOT_CAPACITY_MAX, SLOTS_MAX, type EventInput } from '../../../api/src/types';
 import { getConfig } from '../shared/config';
 import type { Shared } from './App';
 import { useSaveEvent, type Props } from './EventSettingsPage';
@@ -138,7 +138,7 @@ function Guide({ event, go, toast }: Props) {
   );
 }
 
-type SlotRow = { id: string; date: string; time: string; capacity: string; booked: number };
+type SlotRow = { id: string; date: string; time: string; capacity: string; booked: number; waiting: number };
 const newSlotId = () => Math.random().toString(36).slice(2, 10);
 const TIME_IN_RE = /^([01]?\d|2[0-3])[:：]([0-5]\d)$/;
 
@@ -149,8 +149,11 @@ function BookingSettings({ event, save, ...p }: Props) {
   const [description, setDescription] = useState(b.description);
   const [maxPerOrder, setMaxPerOrder] = useState(String(b.maxPerOrder));
   const [askEmail, setAskEmail] = useState(b.askEmail);
+  const [closeMinutes, setCloseMinutes] = useState(b.closeMinutes);
+  const [allowCancel, setAllowCancel] = useState(b.allowCancel);
+  const [waitlist, setWaitlist] = useState(b.waitlist);
   const [pass, setPass] = useState('');
-  const toRows = () => b.slots.map((s) => ({ id: s.id, date: s.date, time: s.time, capacity: String(s.capacity), booked: s.booked }));
+  const toRows = () => b.slots.map((s) => ({ id: s.id, date: s.date, time: s.time, capacity: String(s.capacity), booked: s.booked, waiting: s.waiting }));
   const [rows, setRows] = useState<SlotRow[]>(toRows);
   const [addDate, setAddDate] = useState(event.date || '');
   const [addTimes, setAddTimes] = useState('10:00, 13:00, 15:00');
@@ -173,6 +176,9 @@ function BookingSettings({ event, save, ...p }: Props) {
       description,
       maxPerOrder: n,
       askEmail,
+      closeMinutes,
+      allowCancel,
+      waitlist,
       ...(pass && { pass }),
       slots: rows.map((r) => ({ id: r.id, date: r.date, time: r.time.replace('：', ':').padStart(5, '0'), capacity: Number(r.capacity) })),
       ...extra,
@@ -195,7 +201,7 @@ function BookingSettings({ event, save, ...p }: Props) {
     const added = times
       .map((t) => t.replace('：', ':').padStart(5, '0'))
       .filter((t) => !exists.has(`${addDate} ${t}`))
-      .map((t) => ({ id: newSlotId(), date: addDate, time: t, capacity: String(cap), booked: 0 }));
+      .map((t) => ({ id: newSlotId(), date: addDate, time: t, capacity: String(cap), booked: 0, waiting: 0 }));
     const next = [...rows, ...added].sort((x, y) => `${x.date} ${x.time.padStart(5, '0')}`.localeCompare(`${y.date} ${y.time.padStart(5, '0')}`));
     if (next.length > SLOTS_MAX) return p.toast(`回は ${SLOTS_MAX} までです`, true);
     setRows(next);
@@ -237,6 +243,31 @@ function BookingSettings({ event, save, ...p }: Props) {
         <input type="checkbox" checked={askEmail} onChange={(e) => setAskEmail(e.target.checked)} /> メールアドレスも入れてもらう (必須にする)
       </label>
 
+      <h3 className="card-subtitle" style={{ marginTop: 20 }}>締め切り・キャンセル</h3>
+      <div className="field-row">
+        <label className="field">
+          <span>予約・キャンセルの締め切り <span className="hint">(回ごと)</span></span>
+          <select className="input" value={closeMinutes} onChange={(e) => setCloseMinutes(Number(e.target.value))}>
+            {CLOSE_OPTIONS.map((o) => (
+              <option key={o.minutes} value={o.minutes}>
+                {o.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <label className="small">
+        <input type="checkbox" checked={allowCancel} onChange={(e) => setAllowCancel(e.target.checked)} /> 予約した人が自分でキャンセルできる (締め切りまで。入場済みのチケットはキャンセルできない)
+      </label>
+      <br />
+      <label className="small">
+        <input type="checkbox" checked={waitlist} onChange={(e) => setWaitlist(e.target.checked)} /> 満席の回にキャンセル待ちを受け付ける
+      </label>
+      <p className="small muted">
+        キャンセルや定員を増やして空いたら、先に並んだ人から自動で繰り上げてチケットを出します (入る枚数の人から。締め切りを過ぎたら繰り上げない)。
+        メールアドレスを入れた人には、繰り上がったときにお知らせを 1 通送ります。
+      </p>
+
       <h3 className="card-subtitle" style={{ marginTop: 20 }}>回 (日時と定員)</h3>
       <div className="slot-add">
         <label className="field">
@@ -259,7 +290,7 @@ function BookingSettings({ event, save, ...p }: Props) {
         <div className="table-wrap">
           <table className="slot-table">
             <thead>
-              <tr><th>日付</th><th>時刻</th><th>定員</th><th>予約</th><th /></tr>
+              <tr><th>日付</th><th>時刻</th><th>定員</th><th>予約</th><th>待ち</th><th /></tr>
             </thead>
             <tbody>
               {rows.map((r) => (
@@ -268,6 +299,7 @@ function BookingSettings({ event, save, ...p }: Props) {
                   <td><input className="input" type="time" value={r.time} disabled={r.booked > 0} onChange={(e) => patch(r.id, { time: e.target.value })} /></td>
                   <td><input className="input" type="number" min={Math.max(1, r.booked)} max={SLOT_CAPACITY_MAX} value={r.capacity} onChange={(e) => patch(r.id, { capacity: e.target.value })} /></td>
                   <td className="num">{r.booked}</td>
+                  <td className="num">{r.waiting || ''}</td>
                   <td>
                     <button type="button" className="btn btn-small" disabled={r.booked > 0} title={r.booked > 0 ? '予約が入っている回は消せません' : undefined} onClick={() => setRows(rows.filter((x) => x.id !== r.id))}>
                       消す

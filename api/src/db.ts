@@ -11,6 +11,7 @@
 import { ConditionalCheckFailedException, DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import {
   DynamoDBDocumentClient,
+  DeleteCommand,
   GetCommand,
   PutCommand,
   QueryCommand,
@@ -158,6 +159,9 @@ export interface StoredBooking {
   askEmail: boolean;
   passKey?: string;
   slots: Slot[];
+  closeMinutes?: number;
+  allowCancel?: boolean;
+  waitlist?: boolean;
 }
 
 export interface StoredEvent {
@@ -288,6 +292,117 @@ export interface StoredOrder {
   email: string;
   ticketIds: string[];
   createdAt: string;
+  /** キャンセルした枚数 */
+  cancelled?: number;
+  cancelledAt?: string;
+  /** キャンセル待ちから繰り上がった予約 */
+  waitId?: string;
+}
+
+/** キャンセルした内容を保存する (チケットを消したあと) */
+export async function saveOrder(o: StoredOrder): Promise<void> {
+  await doc.send(new PutCommand({ TableName: TABLE, Item: { PK: `ORDER#${o.id}`, SK: 'ORDER', ...o } }));
+}
+
+/** 未使用のチケットだけ消す (キャンセル)。入場済みなら false */
+export async function deleteUnusedTicket(id: string): Promise<boolean> {
+  try {
+    await doc.send(
+      new DeleteCommand({
+        TableName: TABLE,
+        Key: ticketKey(id),
+        ConditionExpression: '#s = :unused',
+        ExpressionAttributeNames: { '#s': 'status' },
+        ExpressionAttributeValues: { ':unused': 'unused' },
+      }),
+    );
+    return true;
+  } catch (e) {
+    if (isConditionFailed(e)) return false;
+    throw e;
+  }
+}
+
+// ---------- キャンセル待ち ----------
+// 本体 WAIT#<id>|WAIT と、回ごとの並び EVENT#<イベント>|WAITQ#<回>#<並んだ日時>#<id> (先に並んだ順に読む)
+
+export interface StoredWait {
+  id: string;
+  eventId: string;
+  slotId: string;
+  holderName: string;
+  email: string;
+  quantity: number;
+  /** promoting = 繰り上げの途中 (同時に二重にしないための印) */
+  status: 'waiting' | 'promoting' | 'promoted' | 'cancelled';
+  createdAt: string;
+  orderId?: string;
+}
+
+const waitKey = (id: string) => ({ PK: `WAIT#${id}`, SK: 'WAIT' });
+const queueKey = (w: StoredWait) => ({ PK: `EVENT#${w.eventId}`, SK: `WAITQ#${w.slotId}#${w.createdAt}#${w.id}` });
+
+export async function putWait(w: StoredWait): Promise<void> {
+  await doc.send(
+    new TransactWriteCommand({
+      TransactItems: [
+        { Put: { TableName: TABLE, Item: { ...waitKey(w.id), ...w }, ConditionExpression: 'attribute_not_exists(PK)' } },
+        { Put: { TableName: TABLE, Item: { ...queueKey(w), waitId: w.id } } },
+      ],
+    }),
+  );
+}
+
+export async function getWait(id: string): Promise<StoredWait | null> {
+  const res = await doc.send(new GetCommand({ TableName: TABLE, Key: waitKey(id) }));
+  return res.Item ? strip<StoredWait>(res.Item) : null;
+}
+
+/** 繰り上げる前に印を付ける (waiting → promoting)。ほかで先に繰り上げていれば false */
+export async function claimWait(id: string): Promise<boolean> {
+  try {
+    await doc.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: waitKey(id),
+        UpdateExpression: 'SET #s = :to',
+        ConditionExpression: '#s = :from',
+        ExpressionAttributeNames: { '#s': 'status' },
+        ExpressionAttributeValues: { ':to': 'promoting', ':from': 'waiting' },
+      }),
+    );
+    return true;
+  } catch (e) {
+    if (isConditionFailed(e)) return false;
+    throw e;
+  }
+}
+
+/** 並びから外す (繰り上がった・やめた) */
+export async function finishWait(w: StoredWait): Promise<void> {
+  await doc.send(
+    new TransactWriteCommand({
+      TransactItems: [
+        { Put: { TableName: TABLE, Item: { ...waitKey(w.id), ...w } } },
+        { Delete: { TableName: TABLE, Key: queueKey(w) } },
+      ],
+    }),
+  );
+}
+
+/** 回ごとに、並んでいる人の id (先に並んだ順) */
+export async function waitQueue(eventId: string, slotId?: string): Promise<{ slotId: string; waitId: string }[]> {
+  const res = await doc.send(
+    new QueryCommand({
+      TableName: TABLE,
+      KeyConditionExpression: 'PK = :pk AND begins_with(SK, :sk)',
+      ExpressionAttributeValues: { ':pk': `EVENT#${eventId}`, ':sk': slotId ? `WAITQ#${slotId}#` : 'WAITQ#' },
+    }),
+  );
+  return (res.Items ?? [])
+    .map((it) => ({ sk: String(it.SK), slotId: String(it.SK).split('#')[1] ?? '', waitId: String(it.waitId) }))
+    .sort((a, b) => a.sk.localeCompare(b.sk))
+    .map(({ slotId: s, waitId }) => ({ slotId: s, waitId }));
 }
 
 export async function putOrder(o: StoredOrder): Promise<void> {

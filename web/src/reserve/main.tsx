@@ -5,7 +5,8 @@ import { availabilityMark, formatDate, formatSlot } from '../../../api/src/logic
 import type { BookingInput, PublicBooking, PublicSlot } from '../../../api/src/types';
 import { loadConfig } from '../shared/config';
 import { HttpError, request } from '../shared/http';
-import { orderPath, saveOrder, savedOrders } from './saved';
+import { orderPath, saveOrder, savedOrders, savedPath, waitPath } from './saved';
+import { CLOSE_OPTIONS } from '../../../api/src/types';
 import './reserve.css';
 
 type Load = { name: 'loading' } | { name: 'notfound' } | { name: 'error' } | { name: 'ready'; booking: PublicBooking };
@@ -76,7 +77,10 @@ function Flow({ booking, refresh }: { booking: PublicBooking; refresh: () => Pro
   const [orderId, setOrderId] = useState('');
 
   const slot = booking.slots.find((s) => s.id === slotId);
-  const maxQty = slot ? Math.max(0, Math.min(booking.maxPerOrder, slot.remaining)) : booking.maxPerOrder;
+  // 満席の回を選んだときは、キャンセル待ちに並ぶ流れになる
+  const waitMode = !!slot && booking.waitlist && slot.remaining <= 0;
+  const maxQty = slot ? (waitMode ? booking.maxPerOrder : Math.max(0, Math.min(booking.maxPerOrder, slot.remaining))) : booking.maxPerOrder;
+  const closeLabel = CLOSE_OPTIONS.find((o) => o.minutes === booking.closeMinutes)?.label ?? '開始まで';
   const mine = savedOrders().filter((o) => o.eventId === eventId);
 
   const go = (s: Step) => {
@@ -89,7 +93,8 @@ function Flow({ booking, refresh }: { booking: PublicBooking; refresh: () => Pro
     if (qty > maxQty && maxQty > 0) setQty(maxQty);
   }, [maxQty, qty]);
 
-  const infoOk = name.trim().length > 0 && (!booking.askEmail || EMAIL_RE.test(email.trim())) && (!booking.needPass || pass.trim().length > 0);
+  const emailOk = booking.askEmail ? EMAIL_RE.test(email.trim()) : !email.trim() || EMAIL_RE.test(email.trim());
+  const infoOk = name.trim().length > 0 && emailOk && (!booking.needPass || pass.trim().length > 0);
 
   const submit = async () => {
     if (!slot) return;
@@ -97,11 +102,18 @@ function Flow({ booking, refresh }: { booking: PublicBooking; refresh: () => Pro
     setError('');
     try {
       const body: BookingInput = { slotId: slot.id, quantity: qty, holderName: name.trim() };
-      if (booking.askEmail) body.email = email.trim();
+      if (booking.askEmail || (waitMode && email.trim())) body.email = email.trim();
       if (booking.needPass) body.pass = pass;
-      const r = await request<{ orderId: string }>(`/public/booking/${encodeURIComponent(eventId)}`, { method: 'POST', body });
-      saveOrder({ orderId: r.orderId, eventId, eventName: booking.eventName, slot: formatSlot(slot.date, slot.time), quantity: qty });
-      setOrderId(r.orderId);
+      const label = formatSlot(slot.date, slot.time);
+      if (waitMode) {
+        const r = await request<{ waitId: string }>(`/public/booking/${encodeURIComponent(eventId)}/wait`, { method: 'POST', body });
+        saveOrder({ orderId: r.waitId, kind: 'wait', eventId, eventName: booking.eventName, slot: label, quantity: qty });
+        setOrderId(r.waitId);
+      } else {
+        const r = await request<{ orderId: string }>(`/public/booking/${encodeURIComponent(eventId)}`, { method: 'POST', body });
+        saveOrder({ orderId: r.orderId, eventId, eventName: booking.eventName, slot: label, quantity: qty });
+        setOrderId(r.orderId);
+      }
       go(4);
     } catch (e) {
       const msg = e instanceof Error ? e.message : '予約できませんでした';
@@ -153,20 +165,27 @@ function Flow({ booking, refresh }: { booking: PublicBooking; refresh: () => Pro
                 <p className="rv-desc">{booking.description}</p>
               </div>
             )}
+            {!closed && (
+              <p className="rv-policy">
+                予約は各回<b>{closeLabel}</b>
+                {booking.allowCancel ? ' ・ キャンセルも同じ締め切りまでできます' : ' ・ 予約後のキャンセルはできません'}
+                {booking.waitlist && ' ・ 満席の回はキャンセル待ちに並べます'}
+              </p>
+            )}
             {closed ? (
               <div className="rv-card"><p>{booking.open ? '予約できる日時がありません。' : '現在、予約の受付を停止しています。'}</p></div>
             ) : (
-              <SlotPicker slots={booking.slots} selected={slotId} onSelect={setSlotId} />
+              <SlotPicker slots={booking.slots} selected={slotId} onSelect={setSlotId} waitlist={booking.waitlist} />
             )}
             {mine.length > 0 && (
               <div className="rv-card">
                 <h2 className="rv-card-title">この端末で予約したもの</h2>
                 <div className="tix">
                   {mine.map((o) => (
-                    <a key={o.orderId} className="tix-row" href={orderPath(o.orderId)} style={{ color: 'inherit', textDecoration: 'none' }}>
+                    <a key={o.orderId} className="tix-row" href={savedPath(o)} style={{ color: 'inherit', textDecoration: 'none' }}>
                       <div className="tix-main">
                         <div>{o.slot}</div>
-                        <div className="tix-st">{o.quantity} 枚</div>
+                        <div className="tix-st">{o.quantity} 枚{o.kind === 'wait' ? ' ・ キャンセル待ち' : ''}</div>
                       </div>
                       <span className="tix-btn">見る</span>
                     </a>
@@ -179,14 +198,20 @@ function Flow({ booking, refresh }: { booking: PublicBooking; refresh: () => Pro
 
         {step === 1 && slot && (
           <div className="rv-card">
-            <h2 className="rv-card-title">枚数を選ぶ</h2>
+            <h2 className="rv-card-title">{waitMode ? 'キャンセル待ちの枚数' : '枚数を選ぶ'}</h2>
             <p className="rv-note" style={{ marginTop: 0 }}>{formatSlot(slot.date, slot.time)}</p>
             <div className="qty">
               <button type="button" aria-label="1 枚減らす" disabled={qty <= 1} onClick={() => setQty(qty - 1)}>−</button>
               <div className="qty-n" aria-live="polite">{qty}<small>枚</small></div>
               <button type="button" aria-label="1 枚増やす" disabled={qty >= maxQty} onClick={() => setQty(qty + 1)}>＋</button>
             </div>
-            <p className="rv-note">1 回の予約で {booking.maxPerOrder} 枚まで。この回の残りは {slot.remaining} 枚です。お連れの方の分もまとめて予約でき、チケットは 1 枚ずつ発行されます。</p>
+            {waitMode ? (
+              <p className="rv-note">
+                この回は満席です。キャンセル待ちに並ぶと、空きが出たときに<b>先に並んだ人から自動で予約が取れます</b> (枚数分の空きが出たとき)。いま {slot.waiting} 組が待っています。
+              </p>
+            ) : (
+              <p className="rv-note">1 回の予約で {booking.maxPerOrder} 枚まで。この回の残りは {slot.remaining} 枚です。お連れの方の分もまとめて予約でき、チケットは 1 枚ずつ発行されます。</p>
+            )}
           </div>
         )}
 
@@ -198,11 +223,13 @@ function Flow({ booking, refresh }: { booking: PublicBooking; refresh: () => Pro
               <input value={name} onChange={(e) => setName(e.target.value)} maxLength={60} autoComplete="name" />
               <small>入場チケットに表示されます (代表者のお名前)</small>
             </label>
-            {booking.askEmail && (
+            {(booking.askEmail || waitMode) && (
               <label className="rv-field">
-                <span>メールアドレス<span className="req">必須</span></span>
+                <span>
+                  メールアドレス{booking.askEmail ? <span className="req">必須</span> : <span className="opt">任意</span>}
+                </span>
                 <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} maxLength={200} autoComplete="email" inputMode="email" />
-                <small>主催者からの連絡用です。予約時にメールは届きません</small>
+                <small>{waitMode ? '入れておくと、繰り上がって予約が取れたときにメールでお知らせします' : '主催者からの連絡用です。予約時にメールは届きません'}</small>
               </label>
             )}
             {booking.needPass && (
@@ -217,7 +244,7 @@ function Flow({ booking, refresh }: { booking: PublicBooking; refresh: () => Pro
 
         {step === 3 && slot && (
           <div className="rv-card">
-            <h2 className="rv-card-title">予約内容の確認</h2>
+            <h2 className="rv-card-title">{waitMode ? 'キャンセル待ちの内容の確認' : '予約内容の確認'}</h2>
             <table className="rv-table">
               <tbody>
                 <tr><th>イベント</th><td>{booking.eventName}</td></tr>
@@ -225,14 +252,33 @@ function Flow({ booking, refresh }: { booking: PublicBooking; refresh: () => Pro
                 {booking.venue && <tr><th>会場</th><td>{booking.venue}</td></tr>}
                 <tr><th>枚数</th><td>{qty} 枚</td></tr>
                 <tr><th>お名前</th><td>{name.trim()} 様</td></tr>
-                {booking.askEmail && <tr><th>メール</th><td style={{ wordBreak: 'break-all' }}>{email.trim()}</td></tr>}
+                {email.trim() && <tr><th>メール</th><td style={{ wordBreak: 'break-all' }}>{email.trim()}</td></tr>}
               </tbody>
             </table>
-            <p className="rv-note">「予約を確定する」を押すと、その場でチケットが発行されます。</p>
+            <p className="rv-note">
+              {waitMode
+                ? '「キャンセル待ちに並ぶ」を押すと順番が決まります。空きが出たら自動で予約が取れ、チケットが発行されます。締め切りまでに空きが出なければ、そのまま終わります。'
+                : `「予約を確定する」を押すと、その場でチケットが発行されます。${booking.allowCancel ? `キャンセルは各回${closeLabel}できます。` : '予約後のキャンセルはできません。'}`}
+            </p>
           </div>
         )}
 
-        {step === 4 && (
+        {step === 4 && waitMode && (
+          <div className="rv-card">
+            <div className="done-head">
+              <div className="done-icon wait" aria-hidden="true">⌛</div>
+              <h2 className="done-title">キャンセル待ちに並びました</h2>
+            </div>
+            <p className="rv-note" style={{ textAlign: 'center' }}>
+              次のページで、何番目か・繰り上がったかを確かめられます。
+              <br />
+              ページの URL は他の人に教えないでください (この端末にも控えを残しています)。
+            </p>
+            <a className="rv-btn gold wide" style={{ marginTop: 16 }} href={waitPath(orderId)}>キャンセル待ちの状況を見る</a>
+          </div>
+        )}
+
+        {step === 4 && !waitMode && (
           <div className="rv-card">
             <div className="done-head">
               <div className="done-icon" aria-hidden="true">✓</div>
@@ -265,10 +311,14 @@ function Flow({ booking, refresh }: { booking: PublicBooking; refresh: () => Pro
                 '日時を選んでください'
               )}
             </div>
-            {step === 0 && <button className="rv-btn" disabled={!slot || maxQty < 1} onClick={() => go(1)}>次へ</button>}
+            {step === 0 && <button className="rv-btn" disabled={!slot || maxQty < 1} onClick={() => go(1)}>{waitMode ? 'キャンセル待ちへ' : '次へ'}</button>}
             {step === 1 && <button className="rv-btn" disabled={qty < 1 || qty > maxQty} onClick={() => go(2)}>次へ</button>}
             {step === 2 && <button className="rv-btn" disabled={!infoOk} onClick={() => go(3)}>確認へ</button>}
-            {step === 3 && <button className="rv-btn gold" disabled={sending} onClick={submit}>{sending ? '予約中…' : '予約を確定する'}</button>}
+            {step === 3 && (
+              <button className="rv-btn gold" disabled={sending} onClick={submit}>
+                {sending ? '送っています…' : waitMode ? 'キャンセル待ちに並ぶ' : '予約を確定する'}
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -284,14 +334,14 @@ function addMonth(ym: string, n: number) {
 }
 
 /** カレンダーで日を選び、その日の回を選ぶ */
-function SlotPicker({ slots, selected, onSelect }: { slots: PublicSlot[]; selected: string; onSelect: (id: string) => void }) {
+function SlotPicker({ slots, selected, onSelect, waitlist }: { slots: PublicSlot[]; selected: string; onSelect: (id: string) => void; waitlist: boolean }) {
   const byDate = useMemo(() => {
     const m = new Map<string, PublicSlot[]>();
     for (const s of slots) m.set(s.date, [...(m.get(s.date) ?? []), s]);
     return m;
   }, [slots]);
   const dates = [...byDate.keys()].sort();
-  const firstOpen = dates.find((d) => byDate.get(d)!.some((s) => s.remaining > 0)) ?? dates[0] ?? '';
+  const firstOpen = dates.find((d) => byDate.get(d)!.some((s) => s.remaining > 0 && !s.closed)) ?? dates[0] ?? '';
   const selSlot = slots.find((s) => s.id === selected);
   const [day, setDay] = useState(selSlot?.date ?? firstOpen);
   const [ym, setYm] = useState(ymOf(day));
@@ -305,7 +355,9 @@ function SlotPicker({ slots, selected, onSelect }: { slots: PublicSlot[]; select
   for (let d = 1; d <= days; d++) cells.push(`${ym}-${String(d).padStart(2, '0')}`);
 
   const dayMark = (date: string) => {
-    const list = byDate.get(date)!;
+    // 締め切った回は数えない
+    const list = byDate.get(date)!.filter((s) => !s.closed);
+    if (!list.length) return '×';
     const rest = list.reduce((a, s) => a + Math.max(0, s.remaining), 0);
     const cap = list.reduce((a, s) => a + s.capacity, 0);
     return availabilityMark(rest, cap);
@@ -361,12 +413,20 @@ function SlotPicker({ slots, selected, onSelect }: { slots: PublicSlot[]; select
         <h2 className="rv-card-title">{day ? `${formatDate(day)} の時間` : '時間を選ぶ'}</h2>
         <div className="slots">
           {daySlots.map((s) => {
-            const mark = availabilityMark(s.remaining, s.capacity);
+            const mark = s.closed ? '−' : availabilityMark(s.remaining, s.capacity);
+            const canWait = waitlist && !s.closed && s.remaining <= 0;
+            const rest = s.closed ? '受付終了' : s.remaining > 0 ? `残り ${s.remaining} 枚` : canWait ? `満席 ・ キャンセル待ち${s.waiting ? ` ${s.waiting} 組` : 'できます'}` : '満席';
             return (
-              <button key={s.id} className={`slot${s.id === selected ? ' sel' : ''}`} disabled={s.remaining <= 0} aria-pressed={s.id === selected} onClick={() => onSelect(s.id)}>
+              <button
+                key={s.id}
+                className={`slot${s.id === selected ? ' sel' : ''}${canWait ? ' wait' : ''}`}
+                disabled={s.closed || (s.remaining <= 0 && !canWait)}
+                aria-pressed={s.id === selected}
+                onClick={() => onSelect(s.id)}
+              >
                 <span className="slot-time">{s.time}</span>
                 <span className="slot-mark">{mark}</span>
-                <span className="slot-rest">{s.remaining > 0 ? `残り ${s.remaining} 枚` : '満席'}</span>
+                <span className="slot-rest">{rest}</span>
               </button>
             );
           })}
