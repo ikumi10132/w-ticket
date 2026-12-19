@@ -16,8 +16,13 @@ const KEY_OP = 'wt.staff.operator';
 const KEY_EVENT = 'wt.staff.event';
 /** 結果を出しておく時間 */
 const RESULT_MS = 2500;
-/** 同じ QR を続けて読んだときに無視する時間 (結果を閉じた直後に、まだ映っている同じ QR を「使用済み」にしないため) */
-const SAME_CODE_MS = 6000;
+/** 使用済み・無効のときは長めに出す */
+const RESULT_BAD_MS = 4000;
+/**
+ * 同じ QR が映り続けている間は読み直さない (結果を閉じた直後に、まだ映っている QR を「使用済み」にしないため)。
+ * いったん画面から外れてこの時間がたてば、同じ QR でももう一度照合する (2 回目は「使用済み」のエラーになる)
+ */
+const GONE_MS = 1200;
 /** 読み取りに使う画像の幅 (大きすぎると古い端末で遅くなる) */
 const SCAN_WIDTH = 640;
 /** 裏メニュー: 画面の左右のはし (この幅の中) を、両方同時にこの時間押し続けると開く */
@@ -127,12 +132,14 @@ function Scanner() {
   const showResult = useCallback((r: Shown) => {
     setStatus('');
     setShown(r);
-    navigator.vibrate?.(r.result === 'ok' ? [80] : [200, 100, 200]);
+    const ok = r.result === 'ok';
+    navigator.vibrate?.(ok ? [80] : [200, 100, 200]);
+    beep(ok);
     window.setTimeout(() => {
       setShown(null);
       busy.current = false;
       last.current.at = Date.now();
-    }, RESULT_MS);
+    }, ok ? RESULT_MS : RESULT_BAD_MS);
   }, []);
 
   const checkin = useCallback(
@@ -184,7 +191,7 @@ function Scanner() {
         const code = jsQR(img.data, img.width, img.height, { inversionAttempts: 'dontInvert' });
         if (code?.data) {
           const now = Date.now();
-          const repeat = code.data === last.current.code && now - last.current.at < SAME_CODE_MS;
+          const repeat = code.data === last.current.code && now - last.current.at < GONE_MS;
           last.current = { code: code.data, at: now };
           if (!repeat) void checkin(code.data);
         }
@@ -294,6 +301,45 @@ function Scanner() {
   );
 }
 
+/** 「3 分前に入場済み」。2 回目の読み取りだと分かるように */
+function agoText(usedAt: string | null): string {
+  if (!usedAt) return 'すでに入場済みのチケットです';
+  const min = Math.floor((Date.now() - new Date(usedAt).getTime()) / 60000);
+  if (!(min >= 0)) return 'すでに入場済みのチケットです';
+  if (min < 1) return 'たった今 入場済み (2 回目の読み取り)';
+  if (min < 60) return `${min} 分前に入場済み`;
+  return `${Math.floor(min / 60)} 時間前に入場済み`;
+}
+
+// 結果の音 (iPhone はバイブが使えないので音で知らせる)。音は画面に一度触れたあとでないと鳴らない
+let audio: AudioContext | undefined;
+function unlockAudio() {
+  try {
+    audio ??= new AudioContext();
+    if (audio.state === 'suspended') void audio.resume();
+  } catch {
+    /* 音が使えない端末 */
+  }
+}
+function beep(ok: boolean) {
+  if (!audio || audio.state !== 'running') return;
+  const tones = ok ? [[1320, 0, 0.12]] : [[330, 0, 0.18], [330, 0.25, 0.18]];
+  for (const [freq, at, len] of tones) {
+    const o = audio.createOscillator();
+    const g = audio.createGain();
+    o.type = ok ? 'sine' : 'square';
+    o.frequency.value = freq!;
+    g.gain.value = ok ? 0.25 : 0.12;
+    o.connect(g).connect(audio.destination);
+    const t = audio.currentTime + at!;
+    o.start(t);
+    o.stop(t + len!);
+  }
+}
+if (typeof window !== 'undefined') {
+  for (const ev of ['touchend', 'click', 'keydown']) window.addEventListener(ev, unlockAudio, { passive: true });
+}
+
 function ResultOverlay({ r }: { r: Shown }) {
   const who = 'holderName' in r ? `${r.holderName} 様 (${r.eventName})` : '';
   if (r.result === 'ok') {
@@ -303,6 +349,12 @@ function ResultOverlay({ r }: { r: Shown }) {
         <div className="result-message">入場 OK</div>
         <div className="result-sub">{who}</div>
         {r.slot && <div className="result-detail">{r.slot} の回</div>}
+        {r.party && (
+          <div className="result-twice">
+            {r.party.total} 枚の予約の {r.party.seq} 枚目 ・ 入場 {r.party.used}/{r.party.total}
+            {r.party.used < r.party.total && ` (あと ${r.party.total - r.party.used} 人)`}
+          </div>
+        )}
       </div>
     );
   }
@@ -311,6 +363,7 @@ function ResultOverlay({ r }: { r: Shown }) {
       <div className="result bad" role="alert">
         <div className="result-icon">!</div>
         <div className="result-message">使用済みです</div>
+        <div className="result-twice">{agoText(r.usedAt)}</div>
         <div className="result-sub">{who}</div>
         <div className="result-detail">
           {r.slot && `${r.slot} の回 ・ `}

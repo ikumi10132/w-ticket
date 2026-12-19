@@ -192,6 +192,7 @@ export class WTicketStack extends cdk.Stack {
       ['/events/{id}', [PUT]],
       ['/events/{id}/tickets', [GET, POST]],
       ['/tickets/{id}/email', [POST]],
+      ['/tickets/{id}/status', [POST]],
       ['/settings', [GET, PUT]],
     ];
     for (const [p, methods] of adminRoutes) api.addRoutes({ path: p, methods, integration });

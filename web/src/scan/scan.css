@@ -98,3 +98,4 @@ html, body { margin: 0; height: 100%; overflow: hidden; }
 .row-btn { font: inherit; font-size: 13px; font-weight: 700; padding: 8px 12px; border-radius: 8px; border: 1px solid #ccd; background: #fff; color: var(--ink); cursor: pointer; flex: none; }
 .row-btn.danger { color: var(--bad); border-color: #e8b4b0; }
 .row-btn:disabled { opacity: 0.5; }
+.result-twice { display: inline-block; margin-top: 14px; padding: 6px 16px; border-radius: 999px; background: rgba(0, 0, 0, 0.25); font-size: 20px; font-weight: 700; }

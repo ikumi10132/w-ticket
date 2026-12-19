@@ -347,3 +347,38 @@ test('裏メニュー: 入場の数と一覧 (メール・メモは返さない)
   assert.equal((await call('POST /staff/undo', { pin: 'other-pin-1', body: { ticket: t3.id } })).status, 409);
   assert.equal((await call('POST /staff/tickets', { body: {} })).status, 401);
 });
+
+test('部分着券: 複数枚の予約は 1 枚ずつ入場でき、同じ予約の何枚が入ったかが出る。2 回目は使用済み', async () => {
+  const ev = await newEvent();
+  await setBooking(ev.id, { open: true, slots: SLOTS });
+  const r = await book(ev.id, { slotId: 's0', quantity: 3 });
+  const order = await call<PublicOrder>('GET /public/orders/{id}', { id: r.body.orderId });
+  const [t1, t2] = order.body.tickets;
+  const c1 = await call<CheckinResult>('POST /staff/checkin', { pin: PIN, body: { ticket: t2!.id } });
+  assert.equal(c1.body.result, 'ok');
+  assert.deepEqual(c1.body.result === 'ok' && c1.body.party, { seq: 2, total: 3, used: 1 });
+  const again = await call<CheckinResult>('POST /staff/checkin', { pin: PIN, body: { ticket: t2!.id } });
+  assert.equal(again.body.result, 'already_used');
+  const c2 = await call<CheckinResult>('POST /staff/checkin', { pin: PIN, body: { ticket: t1!.id } });
+  assert.deepEqual(c2.body.result === 'ok' && c2.body.party, { seq: 1, total: 3, used: 2 });
+  // 1 枚だけの発行 (管理画面) には出さない
+  const single = await issue(ev.id);
+  const c3 = await call<CheckinResult>('POST /staff/checkin', { pin: PIN, body: { ticket: single.id } });
+  assert.equal(c3.body.result === 'ok' && c3.body.party, undefined);
+});
+
+test('管理画面: 入場の状態を手で直す (入場にする・取り消す)', async () => {
+  const ev = await newEvent();
+  const t = await issue(ev.id);
+  const used = await call<Ticket>('POST /tickets/{id}/status', { claims: MEMBER, id: t.id, body: { status: 'used' } });
+  assert.equal(used.status, 200, used.body.message);
+  assert.equal(used.body.status, 'used');
+  assert.match(used.body.usedBy ?? '', /^管理画面/);
+  assert.equal((await call('POST /tickets/{id}/status', { claims: MEMBER, id: t.id, body: { status: 'used' } })).status, 409);
+  const back = await call<Ticket>('POST /tickets/{id}/status', { claims: MEMBER, id: t.id, body: { status: 'unused' } });
+  assert.equal(back.body.status, 'unused');
+  assert.equal(back.body.usedAt, null);
+  assert.equal((await call('POST /tickets/{id}/status', { claims: MEMBER, id: t.id, body: { status: 'unused' } })).status, 409);
+  assert.equal((await call('POST /tickets/{id}/status', { claims: MEMBER, id: t.id, body: { status: 'x' } })).status, 400);
+  assert.equal((await call('POST /tickets/{id}/status', { claims: OTHER, id: t.id, body: { status: 'used' } })).status, 403);
+});

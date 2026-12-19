@@ -25,6 +25,7 @@ export const api = {
   tickets: (eventId: string) => call<Ticket[]>(`/events/${enc(eventId)}/tickets`),
   issue: (eventId: string, t: TicketInput) => call<Ticket>(`/events/${enc(eventId)}/tickets`, 'POST', t),
   email: (id: string) => call<Ticket>(`/tickets/${enc(id)}/email`, 'POST', {}),
+  setStatus: (id: string, status: 'used' | 'unused') => call<Ticket>(`/tickets/${enc(id)}/status`, 'POST', { status }),
   settings: () => call<SettingsView>('/settings'),
   saveSettings: (s: SettingsInput) => call<SettingsView>('/settings', 'PUT', s),
 };

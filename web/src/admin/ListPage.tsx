@@ -1,7 +1,9 @@
 import { useMemo, useState } from 'react';
 import { formatJst, formatSlot } from '../../../api/src/logic';
 import { ticketUrl } from '../shared/config';
+import type { Ticket } from '../../../api/src/types';
 import type { Shared } from './App';
+import { api } from './api';
 import { copyText } from './util';
 
 export function ListPage(p: Shared) {
@@ -17,6 +19,23 @@ export function ListPage(p: Shared) {
     );
   }, [p.tickets, query, status]);
   const used = rows.filter((t) => t.status === 'used').length;
+  const [busyId, setBusyId] = useState('');
+
+  /** 入場の状態を手で直す (QR が読めなかった・間違えて読んだ) */
+  async function toggle(t: Ticket) {
+    const toUsed = t.status === 'unused';
+    if (!confirm(toUsed ? `${t.holderName} 様を入場済みにしますか？` : `${t.holderName} 様の入場を取り消して、未使用に戻しますか？`)) return;
+    setBusyId(t.id);
+    try {
+      p.upsert(await api.setStatus(t.id, toUsed ? 'used' : 'unused'));
+      p.toast(toUsed ? '入場済みにしました' : '未使用に戻しました');
+    } catch (e) {
+      p.handleError(e);
+      await p.reload();
+    } finally {
+      setBusyId('');
+    }
+  }
 
   return (
     <section className="card">
@@ -94,6 +113,11 @@ export function ListPage(p: Shared) {
                   </td>
                   <td>
                     <span className={`badge badge-${t.status}`}>{t.status === 'used' ? '使用済み' : '未使用'}</span>
+                    <div>
+                      <button className="link-button small" disabled={busyId === t.id} onClick={() => void toggle(t)}>
+                        {t.status === 'used' ? '取り消す' : '入場にする'}
+                      </button>
+                    </div>
                   </td>
                   <td className="nowrap">
                     {formatJst(t.issuedAt)}

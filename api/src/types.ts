@@ -212,9 +212,17 @@ export interface StaffSession {
   eventDate: string;
 }
 
+/** 同じ予約のチケットの入場の数 (複数枚の予約のとき) */
+export interface CheckinParty {
+  /** このチケットは何枚目か */
+  seq: number;
+  total: number;
+  used: number;
+}
+
 export type CheckinResult =
-  | { result: 'ok'; holderName: string; eventName: string; slot?: string }
-  | { result: 'already_used'; holderName: string; eventName: string; usedAt: string | null; usedBy: string | null; slot?: string }
+  | { result: 'ok'; holderName: string; eventName: string; slot?: string; party?: CheckinParty }
+  | { result: 'already_used'; holderName: string; eventName: string; usedAt: string | null; usedBy: string | null; slot?: string; party?: CheckinParty }
   /** 別のイベントのチケット (着券しない) */
   | { result: 'wrong_event'; holderName: string; eventName: string }
   | { result: 'invalid' };

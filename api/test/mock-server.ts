@@ -31,6 +31,7 @@ const ROUTES: [string, RegExp][] = [
   ['GET /events/{id}/tickets', /^\/events\/([^/]+)\/tickets$/],
   ['POST /events/{id}/tickets', /^\/events\/([^/]+)\/tickets$/],
   ['POST /tickets/{id}/email', /^\/tickets\/([^/]+)\/email$/],
+  ['POST /tickets/{id}/status', /^\/tickets\/([^/]+)\/status$/],
   ['GET /settings', /^\/settings$/],
   ['PUT /settings', /^\/settings$/],
   ['POST /staff/session', /^\/staff\/session$/],

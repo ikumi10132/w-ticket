@@ -7,6 +7,7 @@
 //   GET  /events/{id}/tickets        そのイベントのチケット
 //   POST /events/{id}/tickets        そのイベントのチケットを発行
 //   POST /tickets/{id}/email         チケットの URL をメールで送る
+//   POST /tickets/{id}/status        入場の状態を手で直す (used / unused)
 //   GET  /settings                   アプリ共通の設定 (メールの既定の送信元)
 //   PUT  /settings                   アプリ共通の設定を変える
 // スタッフ (W-SSO は使わない。ヘッダー X-Staff-Pin の PIN で確認。PIN はイベントごとで、PIN からイベントが決まる)
@@ -36,6 +37,7 @@ import {
   SLOTS_MAX,
   STAFF_PIN_MAX,
   STAFF_PIN_MIN,
+  type CheckinParty,
   type CheckinResult,
   type EventItem,
   type BookingSettings,
@@ -395,6 +397,22 @@ async function adminRoute(event: APIGatewayProxyEventV2WithJWTAuthorizer, sub: s
       return json(200, { ...ticket, emailedAt: now });
     }
 
+    // 入場の状態を手で直す (QR が読めなかった・間違えて読んだ)
+    case 'POST /tickets/{id}/status': {
+      const want = parseBody(event).status;
+      if (want !== 'used' && want !== 'unused') throw new HttpError(400, '状態は used か unused にしてください');
+      const found = isTicketId(id) ? await db.getTicket(id) : null;
+      if (!found) throw new HttpError(404, 'チケットが見つかりません');
+      if (want === 'used') {
+        const token = header(event, 'authorization').replace(/^Bearer\s+/i, '');
+        const r = await db.checkIn(id, now, `管理画面 (${await adminName(sub, token)})`);
+        if (r.result === 'already_used') throw new HttpError(409, 'このチケットはすでに入場済みです');
+      } else if (!(await db.undoCheckIn(id))) {
+        throw new HttpError(409, 'このチケットはまだ入場していません');
+      }
+      return json(200, await db.getTicket(id));
+    }
+
     case 'GET /settings':
       return json(200, settingsView(await db.getSettings()));
 
@@ -495,7 +513,8 @@ async function staffRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProx
   if (r.result === 'invalid') return json(200, { result: 'invalid' } satisfies CheckinResult);
   const t = r.ticket;
   const slot = t.slotDate && t.slotTime ? formatSlot(t.slotDate, t.slotTime) : undefined;
-  if (r.result === 'ok') return json(200, { result: 'ok', holderName: t.holderName, eventName: ev.name, slot } satisfies CheckinResult);
+  const party = await partyOf(t);
+  if (r.result === 'ok') return json(200, { result: 'ok', holderName: t.holderName, eventName: ev.name, slot, party } satisfies CheckinResult);
   return json(200, {
     result: 'already_used',
     holderName: t.holderName,
@@ -503,7 +522,17 @@ async function staffRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProx
     usedAt: t.usedAt ?? null,
     usedBy: t.usedBy ?? null,
     slot,
+    party,
   } satisfies CheckinResult);
+}
+
+/** 複数枚の予約なら、同じ予約の何枚が入ったか (1 枚ずつ入場できる。残りの人は後から来てもよい) */
+async function partyOf(t: Ticket): Promise<CheckinParty | undefined> {
+  if (!t.orderId || !t.quantity || t.quantity < 2) return undefined;
+  const order = await db.getOrder(t.orderId);
+  if (!order) return undefined;
+  const all = await Promise.all(order.ticketIds.map((x) => (x === t.id ? Promise.resolve(t) : db.getTicket(x))));
+  return { seq: t.seq ?? 0, total: order.ticketIds.length, used: all.filter((x) => x?.status === 'used').length };
 }
 
 // ---------- 参加者 ----------
