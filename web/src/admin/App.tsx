@@ -5,6 +5,7 @@ import { APP_ID, getConfig, loadConfig } from '../shared/config';
 import { initLog, logError, logView } from '../shared/wakalabo-log';
 import { getAccessToken, handleRedirect, isLoggedIn, login, logout } from '../shared/wsso-client';
 import { api, AuthError } from './api';
+import { BookingPage } from './BookingPage';
 import { EventSettingsPage } from './EventSettingsPage';
 import { EventsPage } from './EventsPage';
 import { IssuePage } from './IssuePage';
@@ -56,10 +57,11 @@ export function App() {
 }
 
 /** イベントの中の画面 */
-export type Tab = 'issue' | 'list' | 'settings';
+export type Tab = 'issue' | 'list' | 'booking' | 'settings';
 const TABS: { id: Tab; label: string }[] = [
   { id: 'issue', label: '発行' },
   { id: 'list', label: '発行済み一覧' },
+  { id: 'booking', label: '予約' },
   { id: 'settings', label: 'イベントの設定' },
 ];
 
@@ -298,6 +300,7 @@ function EventConsole(
 
   const shared: Shared = { ...p, tickets, reload, upsert, mailEnabled: p.defaults?.mailEnabled ?? false };
   if (p.tab === 'list') return <ListPage {...shared} />;
+  if (p.tab === 'booking') return <BookingPage {...shared} />;
   if (p.tab === 'settings') return <EventSettingsPage {...shared} />;
   return <IssuePage {...shared} />;
 }

@@ -12,7 +12,7 @@
     回ごとの枚数は `EVENT#<id>|SLOT#<slotId>` の n を条件付きで足す (定員を超えない)。予約が入った回は消せない・定員を予約数より減らせない。過ぎた回は出さない (JST)。
     送り元ごとに 10 分 5 回まで。だれでも使える窓口なので、予約ではメールを送らない。予約の内容は `order.html?order=<UUID>` (端末の localStorage `wt.orders` にも控え)
 - スキャナーの裏メニュー (`web/src/scan/StaffPanel.tsx`): 左右のはしを同時に長押しで開く。PIN のイベントの氏名・状態だけ (`POST /staff/tickets`)、着券の取り消し (`POST /staff/undo`)、手で入場にする (`/staff/checkin`)。隠しているだけなので、守りは PIN
-- 管理画面はイベントごと (ユーザーの指定): イベント一覧 → イベントを開いて 発行 / 一覧 / イベントの設定 (PIN・メール・受付中/終了)。共通設定はメールの既定だけ
+- 管理画面はイベントごと (ユーザーの指定): イベント一覧 → イベントを開いて 発行 / 一覧 / 予約 (使い方・予約ページへの入口・回の編集、web/src/admin/BookingPage.tsx) / イベントの設定 (PIN・メール・受付中/終了)。共通設定はメールの既定だけ
 - メールは SES。送信元は設定画面 (共通 + イベントで上書き) で変えられるが `@wakalabo.net` (cdk.json の mailDomain) のアドレスだけ。`mail` が false の間は「自分のメールアプリで送る」(mailto) だけ (2026-12 から true)
 - デプロイはユーザーが AWS CloudShell で README のコマンドを貼り付けて行う (SCP で GitHub の OIDC 連携が禁止されているため)。リポジトリは公開。個人情報や秘密情報は置かない
 - 新しい API のルートを足したら、wakalabo-apps の `shared/logs.ts` の ACTION_LABELS にも足す (`docs/wakalabo-apps.patch` を更新)

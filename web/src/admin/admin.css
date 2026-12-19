@@ -208,3 +208,15 @@ td .sub { font-size: 12px; color: var(--muted); }
 .slot-table .input { min-height: 38px; padding: 6px 8px; min-width: 0; }
 .slot-table td:nth-child(3) .input { width: 80px; }
 .slot-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* ---- 予約ページの入口と使い方 ---- */
+.bk-head { display: flex; align-items: center; gap: 10px; }
+.bk-entry { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; margin-top: 12px; }
+.bk-qr { border-radius: 8px; border: 1px solid rgba(0, 0, 0, 0.08); flex: none; }
+.bk-entry-main { flex: 1 1 280px; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.bk-steps { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 12px; }
+.bk-steps li { display: flex; gap: 12px; align-items: flex-start; }
+.bk-n { flex: none; width: 28px; height: 28px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 13px; background: var(--surface); border: 1.5px solid var(--accent); color: var(--accent); }
+.bk-steps li.done .bk-n { background: var(--ok); border-color: var(--ok); color: #fff; }
+.bk-steps li.done strong { color: var(--muted); text-decoration: line-through; }
+.link-btn { background: none; border: 0; padding: 0; color: var(--accent); font: inherit; font-weight: 700; cursor: pointer; text-decoration: underline; }

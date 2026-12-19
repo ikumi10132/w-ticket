@@ -84,6 +84,7 @@ function EventRow({ event: e, open }: { event: EventItem; open: (id: string, tab
             {e.date ? formatDate(e.date) : '開催日なし'}
             {e.status === 'closed' && <span className="badge badge-closed">終了</span>}
             {e.status === 'open' && !e.staffPinSet && <span className="badge badge-warn">PIN 未設定</span>}
+            {e.status === 'open' && e.booking.open && <span className="badge badge-used">予約受付中</span>}
           </span>
         </span>
         <span className="event-row-stats">
