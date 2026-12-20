@@ -8,12 +8,14 @@ import { formatDate, formatJst } from '../../../api/src/logic';
 import type { CheckinResult, StaffSession } from '../../../api/src/types';
 import { loadConfig } from '../shared/config';
 import { HttpError, request } from '../shared/http';
+import { CommandMenu, type LastEntry } from './CommandMenu';
 import { StaffPanel } from './StaffPanel';
 import './scan.css';
 
 const KEY_PIN = 'wt.staff.pin';
 const KEY_OP = 'wt.staff.operator';
 const KEY_EVENT = 'wt.staff.event';
+const KEY_SOUND = 'wt.staff.sound';
 /** 結果を出しておく時間 */
 const RESULT_MS = 2500;
 /** 使用済み・無効のときは長めに出す */
@@ -25,20 +27,20 @@ const RESULT_BAD_MS = 4000;
 const GONE_MS = 1200;
 /** 読み取りに使う画像の幅 (大きすぎると古い端末で遅くなる) */
 const SCAN_WIDTH = 640;
-/** 裏メニュー: 画面の左右のはし (この幅の中) を、両方同時にこの時間押し続けると開く */
-const EDGE_PX = 56;
+/** スタッフ用メニュー: 画面の下の左右のすみ (この大きさの中) を、両方同時にこの時間押し続けると開く */
+const CORNER_PX = 96;
 const HOLD_MS = 800;
 
-/** 左右のはしを同時に長押ししたら onOpen (画面にボタンは出さない) */
-function useEdgeHold(enabled: boolean, onOpen: () => void) {
+/** 下の左右のすみを同時に長押ししたら onOpen (画面にボタンは出さない) */
+function useCornerHold(enabled: boolean, onOpen: () => void) {
   const open = useRef(onOpen);
   open.current = onOpen;
   useEffect(() => {
     if (!enabled) return;
     let timer: number | undefined;
     const check = (e: TouchEvent) => {
-      const xs = Array.from(e.touches, (t) => t.clientX);
-      const both = xs.some((x) => x <= EDGE_PX) && xs.some((x) => x >= window.innerWidth - EDGE_PX);
+      const bottom = Array.from(e.touches).filter((t) => t.clientY >= window.innerHeight - CORNER_PX);
+      const both = bottom.some((t) => t.clientX <= CORNER_PX) && bottom.some((t) => t.clientX >= window.innerWidth - CORNER_PX);
       if (both && timer === undefined) {
         timer = window.setTimeout(() => {
           timer = undefined;
@@ -88,9 +90,15 @@ function Scanner() {
   const [status, setStatus] = useState('');
   const [shown, setShown] = useState<Shown | null>(null);
   const [event, setEvent] = useState<StaffSession | null>(savedEvent);
-  const [panelOpen, setPanelOpen] = useState(false);
+  /** menu = コマンドの一覧、status = 入場の状況と一覧、search = チケットを探す */
+  const [overlay, setOverlay] = useState<'menu' | 'status' | 'search' | null>(null);
+  const panelOpen = overlay !== null;
+  const setPanelOpen = (open: boolean) => setOverlay(open ? 'menu' : null);
   const panelRef = useRef(false);
   panelRef.current = panelOpen;
+  const [lastEntry, setLastEntry] = useState<LastEntry | null>(null);
+  const [soundOn, setSoundOn] = useState(() => localStorage.getItem(KEY_SOUND) !== 'off');
+  soundRef.on = soundOn;
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -103,7 +111,7 @@ function Scanner() {
   const rejectPin = useCallback((e: unknown) => {
     forget();
     setEvent(null);
-    setPanelOpen(false);
+    setOverlay(null);
     busy.current = false;
     setPinError(e instanceof HttpError && e.status === 401 ? 'PIN が変わりました。新しい PIN を入力してください' : (e as Error).message);
     setPinOpen(true);
@@ -152,6 +160,7 @@ function Scanner() {
           body: { ticket: text, operator: operatorRef.current.trim() },
           headers: { 'X-Staff-Pin': savedPin() },
         });
+        if (r.result === 'ok') setLastEntry({ ticketId: r.ticketId, holderName: r.holderName, at: Date.now() });
         showResult(r);
       } catch (e) {
         setStatus('');
@@ -205,7 +214,34 @@ function Scanner() {
     if (ready && !pinOpen) void startCamera();
   }, [ready, pinOpen, startCamera]);
 
-  useEdgeHold(ready && !pinOpen && !!event && !panelOpen && !manualOpen, () => setPanelOpen(true));
+  useCornerHold(ready && !pinOpen && !!event && !panelOpen && !manualOpen, () => setPanelOpen(true));
+
+  const closeOverlay = () => {
+    setOverlay(null);
+    // 閉じた直後に、まだ映っている QR を読み直さない
+    last.current.at = Date.now();
+  };
+
+  const changePin = () => {
+    if (!confirm('この端末に保存した PIN を消しますか？\n(別のイベントの PIN に切り替えるときも、ここから)')) return;
+    forget();
+    setEvent(null);
+    setOverlay(null);
+    setPinError('');
+    setPinOpen(true);
+  };
+
+  const undoLast = async () => {
+    if (!lastEntry || !confirm(`${lastEntry.holderName} 様の入場を取り消しますか？\n(未入場に戻り、もう一度 QR で入場できます)`)) return;
+    try {
+      await request('/staff/undo', { method: 'POST', body: { ticket: lastEntry.ticketId }, headers: { 'X-Staff-Pin': savedPin() } });
+      alert(`${lastEntry.holderName} 様の入場を取り消しました`);
+      setLastEntry(null);
+    } catch (e) {
+      if (isPinRejected(e)) return rejectPin(e);
+      alert(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   return (
     <>
@@ -241,13 +277,7 @@ function Scanner() {
             className="icon-btn"
             title="この端末の PIN を消す"
             aria-label="この端末の PIN を消す"
-            onClick={() => {
-              if (!confirm('この端末に保存した PIN を消しますか？\n(別のイベントの PIN に切り替えるときも、ここから)')) return;
-              forget();
-              setEvent(null);
-              setPinError('');
-              setPinOpen(true);
-            }}
+            onClick={changePin}
           >
             🔒
           </button>
@@ -265,16 +295,36 @@ function Scanner() {
       )}
 
       {shown && <ResultOverlay r={shown} />}
-      {panelOpen && (
+      {overlay === 'menu' && (
+        <CommandMenu
+          event={event}
+          pin={savedPin()}
+          last={lastEntry}
+          soundOn={soundOn}
+          onStatus={() => setOverlay('status')}
+          onSearch={() => setOverlay('search')}
+          onUndoLast={() => void undoLast()}
+          onManual={() => {
+            closeOverlay();
+            setManualOpen(true);
+          }}
+          onToggleSound={() => {
+            localStorage.setItem(KEY_SOUND, soundOn ? 'off' : 'on');
+            setSoundOn(!soundOn);
+          }}
+          onChangePin={changePin}
+          onClose={closeOverlay}
+          onPinRejected={rejectPin}
+        />
+      )}
+      {(overlay === 'status' || overlay === 'search') && (
         <StaffPanel
           event={event}
           pin={savedPin()}
           operator={operator}
-          onClose={() => {
-            setPanelOpen(false);
-            // 閉じた直後に、まだ映っている QR を読み直さない
-            last.current.at = Date.now();
-          }}
+          searchFirst={overlay === 'search'}
+          onBack={() => setOverlay('menu')}
+          onClose={closeOverlay}
           onPinRejected={rejectPin}
         />
       )}
@@ -321,8 +371,10 @@ function unlockAudio() {
     /* 音が使えない端末 */
   }
 }
+/** 音のオン・オフ (スタッフ用メニューで切り替える) */
+const soundRef = { on: true };
 function beep(ok: boolean) {
-  if (!audio || audio.state !== 'running') return;
+  if (!soundRef.on || !audio || audio.state !== 'running') return;
   const tones = ok ? [[1320, 0, 0.12]] : [[330, 0, 0.18], [330, 0.25, 0.18]];
   for (const [freq, at, len] of tones) {
     const o = audio.createOscillator();

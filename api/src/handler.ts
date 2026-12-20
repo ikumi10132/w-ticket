@@ -549,7 +549,7 @@ async function staffRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProx
   const t = r.ticket;
   const slot = t.slotDate && t.slotTime ? formatSlot(t.slotDate, t.slotTime) : undefined;
   const party = await partyOf(t);
-  if (r.result === 'ok') return json(200, { result: 'ok', holderName: t.holderName, eventName: ev.name, slot, party } satisfies CheckinResult);
+  if (r.result === 'ok') return json(200, { result: 'ok', ticketId: t.id, holderName: t.holderName, eventName: ev.name, slot, party } satisfies CheckinResult);
   return json(200, {
     result: 'already_used',
     holderName: t.holderName,
@@ -626,20 +626,25 @@ async function readBookingInput(event: APIGatewayProxyEventV2, ev: db.StoredEven
   if (!holderName) throw new HttpError(400, 'お名前を入力してください');
   // 名前は確認メールにそのまま入るので、URL を入れて迷惑メールに使われないようにする
   if (URL_LIKE.test(holderName)) throw new HttpError(400, 'お名前に URL は入れられません');
+  // 2 枚目以降のお名前 (チケットごと)。古い画面から来たときは代表者の名前を使う
+  const rawGuests = Array.isArray(b.guestNames) ? b.guestNames : null;
+  const guestNames = Array.from({ length: qty - 1 }, (_, i) => (rawGuests ? str(rawGuests[i], 60) : holderName));
+  if (guestNames.some((n) => !n)) throw new HttpError(400, '2 枚目からのお名前も入力してください');
+  if (guestNames.some((n) => URL_LIKE.test(n))) throw new HttpError(400, 'お名前に URL は入れられません');
   if (bk.askEmail && !email) throw new HttpError(400, 'メールアドレスを入力してください');
   if (email && !isEmail(email)) throw new HttpError(400, 'メールアドレスの形が正しくありません');
-  return { ip, slot, qty, holderName, email };
+  return { ip, slot, qty, holderName, guestNames, email };
 }
 
 /** 枠を取ったあとで、チケットを枚数分と予約を作る */
-async function createOrder(ev: db.StoredEvent, slot: Slot, qty: number, holderName: string, email: string, waitId?: string): Promise<string> {
+async function createOrder(ev: db.StoredEvent, slot: Slot, qty: number, holderName: string, guestNames: string[], email: string, waitId?: string): Promise<string> {
   const issuedAt = new Date().toISOString();
   const orderId = randomUUID();
   const tickets: Ticket[] = Array.from({ length: qty }, (_, i) => ({
     id: randomUUID(),
     eventId: ev.id,
     eventName: ev.name,
-    holderName,
+    holderName: i === 0 ? holderName : guestNames[i - 1] || holderName,
     email,
     notes: '',
     status: 'unused',
@@ -707,7 +712,7 @@ async function bookingRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayPr
     return json(200, body);
   }
 
-  const { ip, slot, qty, holderName, email } = await readBookingInput(event, ev, bk);
+  const { ip, slot, qty, holderName, guestNames, email } = await readBookingInput(event, ev, bk);
 
   // POST /public/booking/{id}/wait: キャンセル待ちに並ぶ (今は取れないときだけ)
   if (event.routeKey === 'POST /public/booking/{id}/wait') {
@@ -716,7 +721,7 @@ async function bookingRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayPr
     if (left >= qty) throw new HttpError(409, 'この回はまだ空きがあります。そのまま予約してください');
     if ((await db.waitQueue(ev.id, slot.id)).length >= WAIT_MAX) throw new HttpError(409, 'この回のキャンセル待ちはいっぱいです');
     tooMany(bookings, ip, BOOK_LIMIT, true);
-    const w: db.StoredWait = { id: randomUUID(), eventId: ev.id, slotId: slot.id, holderName, email, quantity: qty, status: 'waiting', createdAt: new Date().toISOString() };
+    const w: db.StoredWait = { id: randomUUID(), eventId: ev.id, slotId: slot.id, holderName, guestNames, email, quantity: qty, status: 'waiting', createdAt: new Date().toISOString() };
     await db.putWait(w);
     if (email) await db.putMailRef(await mailKey(email), { kind: 'wait', id: w.id }, w.createdAt);
     return json(201, { waitId: w.id });
@@ -727,7 +732,7 @@ async function bookingRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayPr
     throw new HttpError(409, `${formatSlot(slot.date, slot.time)} の回は残りが足りません。枚数を減らすか、ほかの回を選んでください`);
   }
   tooMany(bookings, ip, BOOK_LIMIT, true);
-  const orderId = await createOrder(ev, slot, qty, holderName, email);
+  const orderId = await createOrder(ev, slot, qty, holderName, guestNames, email);
   if (email && MAIL_ENABLED) {
     try {
       if (await db.countMail(await mailKey(email), todayJst(), MAIL_PER_DAY)) {
@@ -778,7 +783,7 @@ async function promoteWaitlist(ev: db.StoredEvent, slot: Slot): Promise<void> {
       await db.releaseSeats(ev.id, slot.id, w.quantity);
       continue;
     }
-    const orderId = await createOrder(ev, slot, w.quantity, w.holderName, w.email, w.id);
+    const orderId = await createOrder(ev, slot, w.quantity, w.holderName, w.guestNames ?? [], w.email, w.id);
     await db.finishWait({ ...w, status: 'promoted', orderId });
     if (w.email && MAIL_ENABLED) {
       try {
@@ -831,7 +836,7 @@ async function orderRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProx
     holderName: o.holderName,
     quantity: o.ticketIds.length,
     createdAt: o.createdAt,
-    tickets: tickets.map((t) => ({ id: t.id, seq: t.seq ?? 1, status: t.status, usedAt: t.usedAt ?? null })).sort((a, b) => a.seq - b.seq),
+    tickets: tickets.map((t) => ({ id: t.id, seq: t.seq ?? 1, holderName: t.holderName, status: t.status, usedAt: t.usedAt ?? null })).sort((a, b) => a.seq - b.seq),
     cancelled: o.cancelled ?? 0,
     canCancel: canCancel && tickets.some((t) => t.status === 'unused'),
     closesAt: slot && bk ? new Date(closeMs(slot, bk)).toISOString() : '',

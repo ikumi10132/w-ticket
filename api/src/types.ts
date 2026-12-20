@@ -204,7 +204,10 @@ export interface PublicBooking {
 export interface BookingInput {
   slotId: string;
   quantity: number;
+  /** 代表者 (1 枚目) のお名前 */
   holderName: string;
+  /** 2 枚目以降のお名前 (枚数 − 1 人分。チケットごとに出る) */
+  guestNames?: string[];
   email?: string;
   pass?: string;
 }
@@ -219,7 +222,7 @@ export interface PublicOrder {
   holderName: string;
   quantity: number;
   createdAt: string;
-  tickets: { id: string; seq: number; status: TicketStatus; usedAt: string | null }[];
+  tickets: { id: string; seq: number; holderName: string; status: TicketStatus; usedAt: string | null }[];
   /** キャンセルした枚数 */
   cancelled: number;
   /** 今キャンセルできるか (設定・締め切り・イベントの状態) */
@@ -312,7 +315,7 @@ export interface CheckinParty {
 }
 
 export type CheckinResult =
-  | { result: 'ok'; holderName: string; eventName: string; slot?: string; party?: CheckinParty }
+  | { result: 'ok'; ticketId: string; holderName: string; eventName: string; slot?: string; party?: CheckinParty }
   | { result: 'already_used'; holderName: string; eventName: string; usedAt: string | null; usedBy: string | null; slot?: string; party?: CheckinParty }
   /** 別のイベントのチケット (着券しない) */
   | { result: 'wrong_event'; holderName: string; eventName: string }

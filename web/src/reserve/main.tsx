@@ -71,6 +71,8 @@ function Flow({ booking, refresh }: { booking: PublicBooking; refresh: () => Pro
   const [slotId, setSlotId] = useState('');
   const [qty, setQty] = useState(1);
   const [name, setName] = useState('');
+  /** 2 枚目からのお名前 (枚数を減らしても入れた分は残す) */
+  const [guests, setGuests] = useState<string[]>([]);
   const [email, setEmail] = useState('');
   const [pass, setPass] = useState('');
   const [sending, setSending] = useState(false);
@@ -95,14 +97,15 @@ function Flow({ booking, refresh }: { booking: PublicBooking; refresh: () => Pro
   }, [maxQty, qty]);
 
   const emailOk = booking.askEmail ? EMAIL_RE.test(email.trim()) : !email.trim() || EMAIL_RE.test(email.trim());
-  const infoOk = name.trim().length > 0 && emailOk && (!booking.needPass || pass.trim().length > 0);
+  const guestNames = Array.from({ length: Math.max(0, qty - 1) }, (_, i) => (guests[i] ?? '').trim());
+  const infoOk = name.trim().length > 0 && guestNames.every((g) => g) && emailOk && (!booking.needPass || pass.trim().length > 0);
 
   const submit = async () => {
     if (!slot) return;
     setSending(true);
     setError('');
     try {
-      const body: BookingInput = { slotId: slot.id, quantity: qty, holderName: name.trim() };
+      const body: BookingInput = { slotId: slot.id, quantity: qty, holderName: name.trim(), guestNames };
       if (email.trim()) body.email = email.trim();
       if (booking.needPass) body.pass = pass;
       const label = formatSlot(slot.date, slot.time);
@@ -222,8 +225,20 @@ function Flow({ booking, refresh }: { booking: PublicBooking; refresh: () => Pro
             <label className="rv-field">
               <span>お名前<span className="req">必須</span></span>
               <input value={name} onChange={(e) => setName(e.target.value)} maxLength={60} autoComplete="name" />
-              <small>入場チケットに表示されます (代表者のお名前)</small>
+              <small>{qty > 1 ? '代表者 (1 枚目) のお名前です。予約の確認や連絡はこの方あてになります' : '入場チケットに表示されます'}</small>
             </label>
+            {guestNames.map((_, i) => (
+              <label className="rv-field" key={i}>
+                <span>{i + 2} 枚目のお名前<span className="req">必須</span></span>
+                <input
+                  value={guests[i] ?? ''}
+                  onChange={(e) => setGuests((g) => Object.assign([...g], { [i]: e.target.value }))}
+                  maxLength={60}
+                  autoComplete="off"
+                />
+                {i === 0 && <small>チケットは 1 人 1 枚ずつ、それぞれのお名前で発行されます</small>}
+              </label>
+            ))}
             {(booking.askEmail || waitMode || getConfig().mail) && (
               <label className="rv-field">
                 <span>
@@ -258,7 +273,8 @@ function Flow({ booking, refresh }: { booking: PublicBooking; refresh: () => Pro
                 <tr><th>日時</th><td>{formatSlot(slot.date, slot.time)}</td></tr>
                 {booking.venue && <tr><th>会場</th><td>{booking.venue}</td></tr>}
                 <tr><th>枚数</th><td>{qty} 枚</td></tr>
-                <tr><th>お名前</th><td>{name.trim()} 様</td></tr>
+                <tr><th>お名前</th><td>{name.trim()} 様{qty > 1 && ' (代表者)'}</td></tr>
+                {guestNames.map((g, i) => <tr key={i}><th>{i + 2} 枚目</th><td>{g} 様</td></tr>)}
                 {email.trim() && <tr><th>メール</th><td style={{ wordBreak: 'break-all' }}>{email.trim()}</td></tr>}
               </tbody>
             </table>

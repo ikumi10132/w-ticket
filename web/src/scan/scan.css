@@ -99,3 +99,18 @@ html, body { margin: 0; height: 100%; overflow: hidden; }
 .row-btn.danger { color: var(--bad); border-color: #e8b4b0; }
 .row-btn:disabled { opacity: 0.5; }
 .result-twice { display: inline-block; margin-top: 14px; padding: 6px 16px; border-radius: 999px; background: rgba(0, 0, 0, 0.25); font-size: 20px; font-weight: 700; }
+
+/* ---- スタッフ用メニュー (下の左右のすみを同時に長押し) ---- */
+.cmd-list { list-style: none; margin: 12px 0 0; padding: 0; flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; background: #fff; border-radius: 12px; }
+.cmd-list li + li { border-top: 1px solid #eee; }
+.cmd { display: flex; align-items: center; gap: 12px; width: 100%; padding: 14px 12px; border: 0; background: none; font: inherit; color: var(--ink); text-align: left; cursor: pointer; }
+.cmd:active { background: #f0f1f4; }
+.cmd:disabled { opacity: 0.45; }
+.cmd.danger .cmd-label { color: var(--bad); }
+.cmd-icon { font-size: 22px; width: 30px; text-align: center; flex: none; }
+.cmd-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.cmd-label { font-weight: 700; font-size: 15px; }
+.cmd-sub { font-size: 12px; color: #666; line-height: 1.5; }
+.cmd-go { color: #999; font-size: 20px; flex: none; }
+.cmd-back { margin-top: 10px; min-height: 48px; border: 0; border-radius: 10px; background: var(--ink); color: #fff; font: inherit; font-weight: 700; cursor: pointer; }
+.row-id { font-family: ui-monospace, Menlo, monospace; }

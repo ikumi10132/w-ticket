@@ -333,6 +333,8 @@ export interface StoredWait {
   holderName: string;
   email: string;
   quantity: number;
+  /** 2 枚目以降のお名前 */
+  guestNames?: string[];
   /** promoting = 繰り上げの途中 (同時に二重にしないための印) */
   status: 'waiting' | 'promoting' | 'promoted' | 'cancelled';
   createdAt: string;

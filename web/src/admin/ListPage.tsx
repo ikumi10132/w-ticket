@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { formatJst, formatSlot } from '../../../api/src/logic';
+import { formatJst, formatSlot, matchesTicketId, shortTicketId } from '../../../api/src/logic';
 import { ticketUrl } from '../shared/config';
 import type { Ticket } from '../../../api/src/types';
 import type { Shared } from './App';
@@ -15,7 +15,7 @@ export function ListPage(p: Shared) {
     return (p.tickets ?? []).filter(
       (t) =>
         (!status || t.status === status) &&
-        (!q || `${t.holderName} ${t.email} ${t.notes}`.toLowerCase().includes(q)),
+        (!q || `${t.holderName} ${t.email} ${t.notes}`.toLowerCase().includes(q) || matchesTicketId(t.id, q)),
     );
   }, [p.tickets, query, status]);
   const used = rows.filter((t) => t.status === 'used').length;
@@ -52,7 +52,7 @@ export function ListPage(p: Shared) {
           <option value="unused">未使用</option>
           <option value="used">使用済み</option>
         </select>
-        <input className="input" type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="氏名・メール・メモで探す" />
+        <input className="input" type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="氏名・メール・メモ・チケット ID で探す" />
       </div>
 
       {p.tickets && (
@@ -97,6 +97,7 @@ export function ListPage(p: Shared) {
                 <tr key={t.id}>
                   <td>
                     {t.holderName}
+                    <div className="sub">ID {shortTicketId(t.id)}</div>
                     {t.slotDate && (
                       <div className="sub">
                         {formatSlot(t.slotDate, t.slotTime ?? '')}

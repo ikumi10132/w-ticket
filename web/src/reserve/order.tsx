@@ -144,7 +144,7 @@ function OrderPage() {
                 <div className="tix-row" key={t.id}>
                   <div className="tix-n">{t.seq}</div>
                   <div className="tix-main">
-                    <div>{t.seq} 枚目</div>
+                    <div>{t.seq} 枚目 ・ {t.holderName} 様</div>
                     <div className={`tix-st${t.status === 'used' ? ' used' : ''}`}>{t.status === 'used' ? `入場済み (${formatJst(t.usedAt)})` : '未使用'}</div>
                   </div>
                   {order.tickets.length > 1 && t.status === 'unused' && (
@@ -168,8 +168,8 @@ function OrderPage() {
               {unused.length > 1 &&
                 unused.map((t) => (
                   <div className="tix-row" key={t.id}>
-                    <div className="tix-main">{t.seq} 枚目だけ</div>
-                    <button className="tix-btn danger" disabled={busy} onClick={() => void cancel([t.id], `${t.seq} 枚目のチケット`)}>キャンセル</button>
+                    <div className="tix-main">{t.seq} 枚目 ({t.holderName} 様) だけ</div>
+                    <button className="tix-btn danger" disabled={busy} onClick={() => void cancel([t.id], `${t.seq} 枚目 (${t.holderName} 様) のチケット`)}>キャンセル</button>
                   </div>
                 ))}
             </div>

@@ -22,6 +22,18 @@ export function extractTicketId(value: unknown): string {
 }
 
 export const isTicketId = (v: string) => UUID_RE.test(v);
+
+/** 画面に出す短いチケット ID (例 3F2A-9C1B)。チケットの UUID の先頭 8 文字 */
+export const shortTicketId = (id: string) => {
+  const s = id.replace(/-/g, '').slice(0, 8).toUpperCase();
+  return `${s.slice(0, 4)}-${s.slice(4)}`;
+};
+
+/** 検索の言葉がチケット ID に当たるか (短い ID・ハイフンなし・大文字小文字は問わない。3 文字以上) */
+export function matchesTicketId(id: string, query: string): boolean {
+  const q = query.replace(/[\s-]/g, '').toLowerCase();
+  return q.length >= 3 && /^[0-9a-f]+$/.test(q) && id.replace(/-/g, '').toLowerCase().startsWith(q);
+}
 export const isEmail = (v: string) => EMAIL_RE.test(v) && v.length <= 254;
 
 /** 送信元アドレスが、許可したドメイン (wakalabo.net) のものか */

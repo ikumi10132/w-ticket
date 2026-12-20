@@ -88,7 +88,7 @@ test('イベントを作る → 発行 → 参加者の表示 → 着券 → 2 �
 
   const url = `https://w-ticket.wakalabo.net/ticket.html?ticket=${t.id}`;
   const first = await call<CheckinResult>('POST /staff/checkin', { pin: PIN, body: { ticket: url, operator: '受付A' } });
-  assert.deepEqual(first.body, { result: 'ok', holderName: '山田 太郎', eventName: '夏祭り' });
+  assert.deepEqual(first.body, { result: 'ok', ticketId: t.id, holderName: '山田 太郎', eventName: '夏祭り' });
 
   const second = await call<CheckinResult>('POST /staff/checkin', { pin: PIN, body: { ticket: t.id.toUpperCase() } });
   assert.equal(second.body.result, 'already_used');
@@ -538,4 +538,21 @@ test('マイページ: メールのリンクで、そのアドレスの予約・
   // 同じ送り元からの頼みすぎは止める
   for (let i = 0; i < 5; i++) assert.equal((await link('fan@example.com', '10.3.0.1')).status, 200);
   assert.equal((await link('fan@example.com', '10.3.0.1')).status, 429);
+});
+
+test('複数枚の予約: チケットごとにお名前が入る。2 枚目からのお名前がないと予約できない', async () => {
+  const ev = await newEvent();
+  await setBooking(ev.id, { open: true, slots: SLOTS });
+  assert.equal((await book(ev.id, { slotId: 's0', quantity: 3, guestNames: ['二人目', ''] }, '10.4.0.1')).status, 400);
+  assert.equal((await book(ev.id, { slotId: 's0', quantity: 2, guestNames: ['www.spam'] }, '10.4.0.1')).status, 400);
+  const r = await book(ev.id, { slotId: 's0', quantity: 3, guestNames: ['二人目', '三人目'] }, '10.4.0.1');
+  assert.equal(r.status, 201, r.body.message);
+  const o = (await getOrder(r.body.orderId)).body;
+  assert.deepEqual(o.tickets.map((t) => t.holderName), ['予約 太郎', '二人目', '三人目']);
+  assert.equal(o.holderName, '予約 太郎');
+  // 着券の結果にチケット ID が付く (裏メニューで「直前の入場を取り消す」に使う)
+  const c = await call<CheckinResult>('POST /staff/checkin', { pin: PIN, body: { ticket: o.tickets[1]!.id } });
+  assert.equal(c.body.result, 'ok');
+  assert.equal(c.body.result === 'ok' && c.body.ticketId, o.tickets[1]!.id);
+  assert.equal(c.body.result === 'ok' && c.body.holderName, '二人目');
 });

@@ -2,7 +2,7 @@
 import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import QRCode from 'qrcode';
-import { formatDate, formatJst, formatSlot } from '../../../api/src/logic';
+import { formatDate, formatJst, formatSlot, shortTicketId } from '../../../api/src/logic';
 import type { PublicTicket } from '../../../api/src/types';
 import { loadConfig, ticketUrl } from '../shared/config';
 import { HttpError, request } from '../shared/http';
@@ -79,6 +79,10 @@ function TicketPage() {
             </div>
           </div>
         )}
+        <div className="field">
+          <div className="k">チケット ID</div>
+          <div className="v ticket-id">{shortTicketId(id)}</div>
+        </div>
         <div className="field">
           <div className="k">状態</div>
           <span className={`status-pill ${used ? 'used' : 'unused'}`}>{used ? `使用済み (${formatJst(ticket.usedAt)})` : '未使用'}</span>
