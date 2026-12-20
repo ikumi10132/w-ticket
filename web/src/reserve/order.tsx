@@ -15,7 +15,10 @@ const waitId = (q.get('wait') ?? '').trim().toLowerCase();
 
 const Brand = () => (
   <header className="rv-brand">
-    <div className="rv-brand-in">W-<span>ticket</span></div>
+    <div className="rv-brand-in">
+      <div>W-<span>ticket</span></div>
+      <a className="rv-brand-link" href="/mypage.html">マイページ</a>
+    </div>
   </header>
 );
 

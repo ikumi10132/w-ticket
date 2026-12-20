@@ -455,3 +455,58 @@ export async function putSettings(s: StoredSettings): Promise<void> {
   await doc.send(new PutCommand({ TableName: TABLE, Item: { ...SETTINGS_KEY, ...s } }));
 }
 
+
+// ---------- マイページ (メールアドレスごとの予約の一覧) ----------
+// MAIL#<アドレスの HMAC>|REF#<日時>#<order|wait>#<id>。アドレスそのものはキーに入れない
+
+export type MailRef = { kind: 'order' | 'wait'; id: string };
+
+export async function putMailRef(mailKey: string, ref: MailRef, createdAt: string): Promise<void> {
+  await doc.send(new PutCommand({ TableName: TABLE, Item: { PK: `MAIL#${mailKey}`, SK: `REF#${createdAt}#${ref.kind}#${ref.id}`, ...ref } }));
+}
+
+export async function mailRefs(mailKey: string): Promise<MailRef[]> {
+  const res = await doc.send(
+    new QueryCommand({
+      TableName: TABLE,
+      KeyConditionExpression: 'PK = :pk AND begins_with(SK, :sk)',
+      ExpressionAttributeValues: { ':pk': `MAIL#${mailKey}`, ':sk': 'REF#' },
+    }),
+  );
+  return (res.Items ?? []).map((it) => ({ kind: it.kind === 'wait' ? 'wait' : 'order', id: String(it.id) }));
+}
+
+/** 1 つのアドレスに送るメールの数 (日ごと)。max を超えるなら false */
+export async function countMail(mailKey: string, day: string, max: number): Promise<boolean> {
+  try {
+    await doc.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: { PK: `MAILCAP#${mailKey}`, SK: day },
+        UpdateExpression: 'ADD n :q',
+        ConditionExpression: 'attribute_not_exists(n) OR n <= :max',
+        ExpressionAttributeValues: { ':q': 1, ':max': max - 1 },
+      }),
+    );
+    return true;
+  } catch (e) {
+    if (isConditionFailed(e)) return false;
+    throw e;
+  }
+}
+
+export interface StoredMypageToken {
+  mailKey: string;
+  email: string;
+  expiresAt: string;
+}
+
+/** マイページのリンク。トークンそのものは保存せず、ハッシュだけ置く */
+export async function putMypageToken(hash: string, t: StoredMypageToken): Promise<void> {
+  await doc.send(new PutCommand({ TableName: TABLE, Item: { PK: `MYPAGE#${hash}`, SK: 'TOKEN', ...t, ttl: Math.floor(Date.parse(t.expiresAt) / 1000) } }));
+}
+
+export async function getMypageToken(hash: string): Promise<StoredMypageToken | null> {
+  const res = await doc.send(new GetCommand({ TableName: TABLE, Key: { PK: `MYPAGE#${hash}`, SK: 'TOKEN' } }));
+  return res.Item ? strip<StoredMypageToken>(res.Item) : null;
+}

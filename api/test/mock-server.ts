@@ -45,6 +45,8 @@ const ROUTES: [string, RegExp][] = [
   ['POST /public/booking/{id}/wait', /^\/public\/booking\/([^/]+)\/wait$/],
   ['GET /public/waits/{id}', /^\/public\/waits\/([^/]+)$/],
   ['POST /public/waits/{id}/cancel', /^\/public\/waits\/([^/]+)\/cancel$/],
+  ['POST /public/mypage/link', /^\/public\/mypage\/link$/],
+  ['POST /public/mypage', /^\/public\/mypage$/],
   ['GET /public/tickets/{id}', /^\/public\/tickets\/([^/]+)$/],
 ];
 
@@ -52,7 +54,7 @@ const configPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 if (!existsSync(configPath)) {
   writeFileSync(
     configPath,
-    JSON.stringify({ apiUrl: `http://localhost:${PORT}`, ssoUrl: '', wssoClientId: '', region: 'ap-southeast-2', siteUrl: WEB, mock: true }, null, 2),
+    JSON.stringify({ apiUrl: `http://localhost:${PORT}`, ssoUrl: '', wssoClientId: '', region: 'ap-southeast-2', siteUrl: WEB, mail: true, mock: true }, null, 2),
   );
   console.log('web/public/config.json を mock 用に作りました');
 }

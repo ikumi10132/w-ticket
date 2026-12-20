@@ -10,11 +10,14 @@
   - 予約 (`reserve.html?event=<イベント ID>`、web/src/reserve/) = ログインなし。予約サイト風の流れ (日時 → 枚数 → お客様情報 → 確認 → 完了)。支払い・券種はない (ユーザーの指定)。
     イベントの設定で回 (`booking.slots`: 日付・時刻・定員) を作って受付を始めたときだけ。合言葉は任意で HMAC だけ保存。その場で枚数分のチケット (source = booking、slotId・orderId・seq) と予約 (`ORDER#<id>|ORDER`) を作る。
     回ごとの枚数は `EVENT#<id>|SLOT#<slotId>` の n を条件付きで足す (定員を超えない)。予約が入った回は消せない・定員を予約数より減らせない。過ぎた回は出さない (JST)。
-    送り元ごとに 10 分 5 回まで。だれでも使える窓口なので、予約ではメールを送らない。予約の内容は `order.html?order=<UUID>` (端末の localStorage `wt.orders` にも控え)
+    送り元ごとに 10 分 5 回まで。予約の内容は `order.html?order=<UUID>` (端末の localStorage `wt.orders` にも控え)
+    予約の確認メール: メールを入れた予約にだけ 1 通 (`bookedMail`)。だれでも使える窓口なので、1 アドレス 1 日 10 通まで (`MAILCAP#<アドレスの HMAC>|<日付>`)・お名前に URL は不可
+    マイページ (`mypage.html`、web/src/reserve/mypage.tsx、ユーザーの指定でメールのリンク): `POST /public/mypage/link` で 7 日のリンク (`#t=<トークン>`) を送る。予約があるかどうかは答えに出さない。
+    トークンはハッシュだけ `MYPAGE#<sha256>|TOKEN` (ttl で自動で消える)。一覧は `MAIL#<アドレスの HMAC>|REF#<日時>#<order|wait>#<id>` (予約・キャンセル待ちを作るときに入れる)。`POST /public/mypage` で一覧
     締め切り (`booking.closeMinutes`、CLOSE_OPTIONS): 回の開始の何分前まで予約・キャンセル・キャンセル待ちを受け付けるか。過ぎた回は「受付終了」で出す。
     キャンセル (`allowCancel`、既定 true): `POST /public/orders/{id}/cancel`。未使用のチケットだけ消して (条件付き Delete) 枠を返す。1 枚ずつもできる。
     キャンセル待ち (`waitlist`): 満席の回だけ並べる (`WAIT#<id>|WAIT` と並び `EVENT#<id>|WAITQ#<回>#<日時>#<id>`)。キャンセル・定員を増やしたときに、先に並んだ順に入る枚数の人を自動で繰り上げて予約を作る (`claimWait` で二重を防ぐ)。
-    並んだ人がメールを入れていれば、繰り上がったときだけ 1 通送る (それ以外の予約・待ちではメールを送らない)。状況は `order.html?wait=<UUID>`
+    並んだ人がメールを入れていれば、繰り上がったときに 1 通送る。状況は `order.html?wait=<UUID>`
 - スキャナー: 同じ QR は映り続けている間は読み直さない。いったん画面から外れて 1.2 秒たてば読み直す (2 回目は「使用済み」の赤い画面と「◯分前に入場済み」)。結果は音でも知らせる (iPhone はバイブなし)。
   複数枚の予約は 1 枚ずつ入場できる (部分着券)。着券の結果に同じ予約の入場の数 (`party`) を付ける
 - 管理画面の一覧から入場の状態を直せる (`POST /tickets/{id}/status`、usedBy = 管理画面 (名前))

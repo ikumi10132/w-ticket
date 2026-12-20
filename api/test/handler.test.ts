@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import type { APIGatewayProxyEventV2, APIGatewayProxyStructuredResultV2 } from 'aws-lambda';
-import type { CheckinResult, EventItem, PublicBooking, PublicOrder, PublicTicket, PublicWait, SettingsView, StaffSession, StaffTickets, Ticket } from '../src/types.js';
+import type { CheckinResult, EventItem, PublicBooking, PublicOrder, PublicTicket, PublicWait, MyPage, SettingsView, StaffSession, StaffTickets, Ticket } from '../src/types.js';
 import { sentMails, store } from './memory-db.js';
 
 process.env.TABLE_NAME = 'ticket';
@@ -477,4 +477,65 @@ test('キャンセル待ち: 満席だけ並べる。空いたら先に並んだ
   assert.equal(stop.body.status, 'cancelled');
   assert.equal((await call('POST /public/waits/{id}/cancel', { id: w3.body.waitId })).status, 409);
   assert.equal((await call('POST /public/waits/{id}/cancel', { id: big.body.waitId })).status, 409);
+});
+
+test('予約の確認メール: メールを入れた予約にだけ送る。名前に URL は入れられない', async () => {
+  const ev = await newEvent();
+  await setBooking(ev.id, { open: true, venue: '公民館', slots: SLOTS });
+  sentMails.length = 0;
+  assert.equal((await book(ev.id, { slotId: 's0' })).status, 201);
+  assert.equal(sentMails.length, 0);
+  const r = await book(ev.id, { slotId: 's0', quantity: 2, email: 'Me@Example.com' });
+  assert.equal(r.status, 201, r.body.message);
+  assert.equal(sentMails.length, 1);
+  const text = JSON.stringify(sentMails[0]);
+  assert.match(text, new RegExp(`order\\.html\\?order=${r.body.orderId}`));
+  assert.match(text, /mypage\.html/);
+  assert.match(text, /公民館/);
+  assert.equal((await book(ev.id, { slotId: 's0', holderName: 'http://spam.example' }, '10.9.9.9')).status, 400);
+  assert.equal((await book(ev.id, { slotId: 's0', holderName: 'お得 www.spam' }, '10.9.9.9')).status, 400);
+});
+
+test('マイページ: メールのリンクで、そのアドレスの予約・キャンセル待ちが見られる', async () => {
+  const ev = await newEvent();
+  await setBooking(ev.id, { open: true, waitlist: true, slots: [{ id: 's1', date: '2099-01-10', time: '13:00', capacity: 2 }] });
+  const a = await book(ev.id, { slotId: 's1', quantity: 2, email: 'fan@example.com' }, '10.1.0.1');
+  const w = await call<{ waitId: string }>('POST /public/booking/{id}/wait', { id: ev.id, ip: '10.1.0.2', body: { holderName: '待つ 人', quantity: 1, slotId: 's1', email: 'FAN@example.com' } });
+  assert.equal(w.status, 201, w.body.message);
+  await book(ev.id, { slotId: 's1', email: 'other@example.com' }, '10.1.0.3'); // 満席なので失敗するが、関係ない
+  const link = (email: string, ip = '10.2.0.1') => call<{ ok: boolean }>('POST /public/mypage/link', { ip, body: { email } });
+
+  // 予約のないアドレスにも同じ答え (メールは送らない)
+  sentMails.length = 0;
+  assert.deepEqual((await link('nobody@example.com')).body, { ok: true });
+  assert.equal(sentMails.length, 0);
+  assert.equal((await link('not-an-email')).status, 400);
+
+  assert.deepEqual((await link('fan@example.com')).body, { ok: true });
+  assert.equal(sentMails.length, 1);
+  const token = /mypage\.html#t=([A-Za-z0-9_-]+)/.exec(JSON.stringify(sentMails[0]))?.[1];
+  assert.ok(token);
+  // トークンそのものは保存しない
+  assert.ok(![...store.values()].some((it) => JSON.stringify(it).includes(token!)));
+
+  const me = await call<MyPage>('POST /public/mypage', { body: { token } });
+  assert.equal(me.status, 200, me.body.message);
+  assert.equal(me.body.email, 'f***@example.com');
+  assert.deepEqual(me.body.items.map((i) => [i.kind, i.status, i.quantity]).sort(), [['order', 'active', 2], ['wait', 'waiting', 1]]);
+  assert.equal(me.body.items.find((i) => i.kind === 'order')!.id, a.body.orderId);
+  assert.equal((await call('POST /public/mypage', { body: { token: 'wrong' } })).status, 401);
+  assert.equal((await call('POST /public/mypage', { body: {} })).status, 401);
+
+  // キャンセルするとマイページにも出る。待っていた人は繰り上がって予約になる
+  await cancel(a.body.orderId);
+  const after = (await call<MyPage>('POST /public/mypage', { body: { token } })).body.items;
+  assert.deepEqual(after.map((i) => [i.kind, i.status]).sort(), [['order', 'cancelled'], ['order', 'promoted']]);
+
+  // 期限切れ
+  for (const it of store.values()) if (String(it.PK).startsWith('MYPAGE#')) it.expiresAt = '2000-01-01T00:00:00.000Z';
+  assert.equal((await call('POST /public/mypage', { body: { token } })).status, 401);
+
+  // 同じ送り元からの頼みすぎは止める
+  for (let i = 0; i < 5; i++) assert.equal((await link('fan@example.com', '10.3.0.1')).status, 200);
+  assert.equal((await link('fan@example.com', '10.3.0.1')).status, 429);
 });

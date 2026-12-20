@@ -82,3 +82,44 @@ export async function sendMail(to: string, m: { subject: string; body: string },
     }),
   );
 }
+
+/** 予約が取れたお知らせ (予約した人が入れたアドレスにだけ) */
+export function bookedMail(p: { holderName: string; eventName: string; slot: string; venue: string; quantity: number; orderId: string; orderNo: string; cancelUntil: string | null }, mail: MailSettings, siteUrl: string) {
+  const base = siteUrl.replace(/\/+$/, '');
+  const lines = [
+    `${p.holderName} 様`,
+    '',
+    `${p.eventName} のご予約を受け付けました。`,
+    '',
+    `予約番号: ${p.orderNo}`,
+    `日時: ${p.slot}`,
+    ...(p.venue ? [`会場: ${p.venue}`] : []),
+    `枚数: ${p.quantity} 枚`,
+    '',
+    '予約の内容と入場チケット (QR コード) は下記の URL で確認できます。当日は会場の受付で QR コードをご提示ください。',
+    '',
+    `${base}/order.html?order=${p.orderId}`,
+    '',
+    p.cancelUntil ? `キャンセルは ${p.cancelUntil} まで、上の URL からできます。` : 'このイベントは予約後のキャンセルができません。',
+    `ほかの予約もまとめて見るときは、マイページ (${base}/mypage.html) をご利用ください。`,
+    '',
+    '※ この URL はご本人以外に共有しないでください。',
+  ];
+  if (mail.footer.trim()) lines.push('', mail.footer.trim());
+  return { subject: `【${p.eventName}】ご予約を受け付けました (${p.orderNo})`, body: lines.join('\n') };
+}
+
+/** マイページのリンク */
+export function mypageMail(link: string, expires: string, mail: MailSettings) {
+  const lines = [
+    'W-ticket のマイページを開くリンクです。',
+    'このメールアドレスで予約したもの (キャンセル待ちを含む) の一覧が見られます。',
+    '',
+    link,
+    '',
+    `このリンクは ${expires} まで使えます。`,
+    'お心当たりがない場合は、このメールを破棄してください。',
+  ];
+  if (mail.footer.trim()) lines.push('', mail.footer.trim());
+  return { subject: '【W-ticket】マイページのリンク', body: lines.join('\n') };
+}

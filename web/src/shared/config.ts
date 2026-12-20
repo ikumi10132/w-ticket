@@ -11,6 +11,8 @@ export interface AppConfig {
   logUrl?: string;
   /** チケットの URL に使う、この画面の URL (独自ドメインがあればそれ) */
   siteUrl: string;
+  /** メール (SES) を送れるか。false の間は予約の確認メール・マイページのリンクを出さない */
+  mail?: boolean;
   /** ローカルの動作確認用サーバー (npm run dev:mock) のときだけ true。W-SSO を通さない */
   mock?: boolean;
 }

@@ -24,7 +24,9 @@
 //   POST /public/booking/{id}/wait   満席の回のキャンセル待ちに並ぶ
 //   GET  /public/waits/{id}          キャンセル待ちの状態 (何番目・繰り上がったか)
 //   POST /public/waits/{id}/cancel   キャンセル待ちをやめる
-import { randomUUID } from 'node:crypto';
+//   POST /public/mypage/link         マイページのリンクをメールで送る (予約したことがあるアドレスにだけ。答えはいつも同じ)
+//   POST /public/mypage              マイページ (メールのリンクのトークンで、そのアドレスの予約・キャンセル待ちの一覧)
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type {
   APIGatewayProxyEventV2,
   APIGatewayProxyEventV2WithJWTAuthorizer,
@@ -32,7 +34,7 @@ import type {
 } from 'aws-lambda';
 import * as db from './db.js';
 import { extractTicketId, formatSlot, groupsFromClaim, isAddressInDomain, isEmail, isTicketId } from './logic.js';
-import { promotedMail, sendMail, sendTicketMail } from './mail.js';
+import { bookedMail, mypageMail, promotedMail, sendMail, sendTicketMail } from './mail.js';
 import { newPinSecret, pinKey } from './pin.js';
 import {
   BOOKING_PASS_MAX,
@@ -44,6 +46,8 @@ import {
   STAFF_PIN_MIN,
   type CheckinParty,
   type PublicWait,
+  type MyItem,
+  type MyPage,
   type CheckinResult,
   type EventItem,
   type BookingSettings,
@@ -592,6 +596,8 @@ async function publicRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayPro
 
 // ---------- 予約 (ログインなし) ----------
 
+const URL_LIKE = /https?:|www\.|:\/\/|\.(com|net|jp|org|io|xyz|ru|cn)\b/i;
+
 /** 予約の回数 (送り元ごと)。10 分に BOOK_LIMIT 回まで。合言葉の間違いもここで数える */
 const BOOK_LIMIT = 5;
 const PASS_FAIL_LIMIT = 10;
@@ -618,6 +624,8 @@ async function readBookingInput(event: APIGatewayProxyEventV2, ev: db.StoredEven
   const holderName = str(b.holderName, 60);
   const email = str(b.email, 254);
   if (!holderName) throw new HttpError(400, 'お名前を入力してください');
+  // 名前は確認メールにそのまま入るので、URL を入れて迷惑メールに使われないようにする
+  if (URL_LIKE.test(holderName)) throw new HttpError(400, 'お名前に URL は入れられません');
   if (bk.askEmail && !email) throw new HttpError(400, 'メールアドレスを入力してください');
   if (email && !isEmail(email)) throw new HttpError(400, 'メールアドレスの形が正しくありません');
   return { ip, slot, qty, holderName, email };
@@ -651,6 +659,8 @@ async function createOrder(ev: db.StoredEvent, slot: Slot, qty: number, holderNa
   try {
     for (const t of tickets) await db.putTicket(t);
     await db.putOrder({ id: orderId, eventId: ev.id, slotId: slot.id, holderName, email, ticketIds: tickets.map((t) => t.id), createdAt: issuedAt, ...(waitId && { waitId }) });
+    // マイページの一覧に入れる (繰り上げの予約は、元のキャンセル待ちから見えるので入れない)
+    if (email && !waitId) await db.putMailRef(await mailKey(email), { kind: 'order', id: orderId }, issuedAt);
   } catch (e) {
     await db.releaseSeats(ev.id, slot.id, qty);
     throw e;
@@ -708,6 +718,7 @@ async function bookingRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayPr
     tooMany(bookings, ip, BOOK_LIMIT, true);
     const w: db.StoredWait = { id: randomUUID(), eventId: ev.id, slotId: slot.id, holderName, email, quantity: qty, status: 'waiting', createdAt: new Date().toISOString() };
     await db.putWait(w);
+    if (email) await db.putMailRef(await mailKey(email), { kind: 'wait', id: w.id }, w.createdAt);
     return json(201, { waitId: w.id });
   }
 
@@ -716,7 +727,35 @@ async function bookingRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayPr
     throw new HttpError(409, `${formatSlot(slot.date, slot.time)} の回は残りが足りません。枚数を減らすか、ほかの回を選んでください`);
   }
   tooMany(bookings, ip, BOOK_LIMIT, true);
-  return json(201, { orderId: await createOrder(ev, slot, qty, holderName, email) });
+  const orderId = await createOrder(ev, slot, qty, holderName, email);
+  if (email && MAIL_ENABLED) {
+    try {
+      if (await db.countMail(await mailKey(email), todayJst(), MAIL_PER_DAY)) {
+        const mail = mailFor(ev, await settings());
+        const cancelUntil = (bk.allowCancel ?? true) ? formatJst(closeMs(slot, bk)) : null;
+        const m = bookedMail({ holderName, eventName: ev.name, slot: formatSlot(slot.date, slot.time), venue: bk.venue, quantity: qty, orderId, orderNo: orderNo(orderId), cancelUntil }, mail, SITE_URL);
+        await sendMail(email, m, mail);
+      }
+    } catch (e) {
+      // メールが送れなくても予約はできている (画面と order.html で見られる)
+      console.error('booked mail', (e as Error).name, (e as Error).message);
+    }
+  }
+  return json(201, { orderId });
+}
+
+/** 1 つのアドレスに 1 日に送るメールの数 (予約の確認・マイページのリンク)。迷惑メールの踏み台にされないように */
+const MAIL_PER_DAY = 10;
+
+/** メールアドレスのキー (アドレスそのものはキーに入れない) */
+const mailKey = async (email: string) => pinKey(`mail:${email.trim().toLowerCase()}`, await secret());
+
+const todayJst = () => new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 10);
+/** 日本時間の「12/20 (日) 13:00」 */
+function formatJst(ms: number): string {
+  const d = new Date(ms + 9 * 3600_000);
+  const iso = d.toISOString();
+  return `${formatSlot(iso.slice(0, 10), iso.slice(11, 16))}`;
 }
 
 /** 1 つの回に並べるキャンセル待ちの組の数 */
@@ -837,12 +876,100 @@ async function waitRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProxy
   return json(200, body);
 }
 
+// ---------- マイページ (メールのリンク) ----------
+
+const MYPAGE_DAYS = 7;
+const MYPAGE_LINK_LIMIT = 5;
+const mypageLinks = new Map<string, number[]>();
+const hashToken = (t: string) => createHash('sha256').update(t).digest('base64url');
+
+/** a***@example.com */
+const maskEmail = (e: string) => {
+  const [user = '', domain = ''] = e.split('@');
+  return `${user.slice(0, 1)}***@${domain}`;
+};
+
+async function mypageRoute(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyStructuredResultV2> {
+  const b = parseBody(event);
+
+  if (event.routeKey === 'POST /public/mypage/link') {
+    if (!MAIL_ENABLED) throw new HttpError(503, 'いまはメールを送れません。予約のときの画面か、この端末に残っている予約から確認してください');
+    const ip = event.requestContext.http?.sourceIp ?? 'unknown';
+    if (tooMany(mypageLinks, ip, MYPAGE_LINK_LIMIT, true)) throw new HttpError(429, '回数が多すぎます。しばらく待ってからやり直してください');
+    const email = str(b.email, 254);
+    if (!isEmail(email)) throw new HttpError(400, 'メールアドレスの形が正しくありません');
+    const key = await mailKey(email);
+    // 予約があるかどうかは答えに出さない (だれのアドレスで予約があるか分からないように)
+    if ((await db.mailRefs(key)).length && (await db.countMail(key, todayJst(), MAIL_PER_DAY))) {
+      const token = randomBytes(24).toString('base64url');
+      const expiresAt = new Date(Date.now() + MYPAGE_DAYS * 86400_000).toISOString();
+      await db.putMypageToken(hashToken(token), { mailKey: key, email: email.toLowerCase(), expiresAt });
+      try {
+        const mail = mailFor(null, await settings());
+        // トークンは # の後ろに置く (サーバーのログや Referer に残さない)
+        await sendMail(email, mypageMail(`${SITE_URL.replace(/\/+$/, '')}/mypage.html#t=${token}`, formatJst(Date.parse(expiresAt)), mail), mail);
+      } catch (e) {
+        console.error('mypage mail', (e as Error).name, (e as Error).message);
+      }
+    }
+    return json(200, { ok: true });
+  }
+
+  // POST /public/mypage
+  const token = str(b.token, 100);
+  const t = token ? await db.getMypageToken(hashToken(token)) : null;
+  if (!t || Date.parse(t.expiresAt) <= Date.now()) throw new HttpError(401, 'リンクの期限が切れています。もう一度メールでリンクを受け取ってください');
+  const refs = (await db.mailRefs(t.mailKey)).reverse().slice(0, 50);
+  const now = Date.now();
+  const events = new Map<string, db.StoredEvent | null>();
+  const eventOf = async (id: string) => {
+    if (!events.has(id)) events.set(id, await db.getEvent(id));
+    return events.get(id) ?? null;
+  };
+  const items: MyItem[] = [];
+  for (const r of refs) {
+    if (r.kind === 'order') {
+      const o = await db.getOrder(r.id);
+      if (!o) continue;
+      const ev = await eventOf(o.eventId);
+      const slot = ev?.booking?.slots.find((s) => s.id === o.slotId);
+      const tickets = (await Promise.all(o.ticketIds.map((id) => db.getTicket(id)))).filter((x): x is Ticket => !!x);
+      const first = tickets[0];
+      const slotDate = slot?.date ?? first?.slotDate ?? '';
+      const slotTime = slot?.time ?? first?.slotTime ?? '';
+      const status: MyItem['status'] = !tickets.length
+        ? 'cancelled'
+        : tickets.every((x) => x.status === 'used')
+          ? 'used'
+          : slotDate && startMs({ id: '', date: slotDate, time: slotTime, capacity: 0 }) + 6 * 3600_000 < now
+            ? 'past'
+            : 'active';
+      items.push({ kind: 'order', id: o.id, eventName: ev?.name ?? first?.eventName ?? '', venue: ev?.booking?.venue ?? '', slotDate, slotTime, quantity: tickets.length || (o.cancelled ?? 0), status, position: 0, createdAt: o.createdAt });
+    } else {
+      const w = await db.getWait(r.id);
+      if (!w) continue;
+      const ev = await eventOf(w.eventId);
+      const bk = ev?.booking;
+      const slot = bk?.slots.find((s) => s.id === w.slotId);
+      const live = !!(ev && bk && slot && ev.status === 'open' && now < closeMs(slot, bk));
+      let position = 0;
+      if (w.status === 'waiting' && live) position = (await db.waitQueue(w.eventId, w.slotId)).findIndex((q) => q.waitId === w.id) + 1;
+      // 繰り上がったら、できた予約のほうを出す
+      const status: MyItem['status'] = w.status === 'waiting' && !live ? 'expired' : w.status === 'promoting' ? 'waiting' : w.status;
+      items.push({ kind: w.status === 'promoted' && w.orderId ? 'order' : 'wait', id: w.status === 'promoted' && w.orderId ? w.orderId : w.id, eventName: ev?.name ?? '', venue: bk?.venue ?? '', slotDate: slot?.date ?? '', slotTime: slot?.time ?? '', quantity: w.quantity, status, position, createdAt: w.createdAt });
+    }
+  }
+  const body: MyPage = { email: maskEmail(t.email), expiresAt: t.expiresAt, items };
+  return json(200, body);
+}
+
 export async function handler(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyStructuredResultV2> {
   try {
     if (event.routeKey === 'GET /public/tickets/{id}') return await publicRoute(event);
     if (event.routeKey.includes(' /public/booking/{id}')) return await bookingRoute(event);
     if (event.routeKey.includes(' /public/orders/{id}')) return await orderRoute(event);
     if (event.routeKey.includes(' /public/waits/{id}')) return await waitRoute(event);
+    if (event.routeKey.startsWith('POST /public/mypage')) return await mypageRoute(event);
     if (event.routeKey.startsWith('POST /staff/')) return await staffRoute(event);
 
     const claims = (event as APIGatewayProxyEventV2WithJWTAuthorizer).requestContext.authorizer?.jwt?.claims;
@@ -867,5 +994,6 @@ export const resetForTest = () => {
   failures.clear();
   bookings.clear();
   passFailures.clear();
+  mypageLinks.clear();
   nameCache.clear();
 };

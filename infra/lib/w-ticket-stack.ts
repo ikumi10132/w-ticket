@@ -76,6 +76,8 @@ export class WTicketStack extends cdk.Stack {
         },
       ],
       billing: dynamodb.Billing.onDemand(),
+      // マイページのリンク (7 日) を自動で消す
+      timeToLiveAttribute: 'ttl',
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
       deletionProtection: true,
       removalPolicy: cdk.RemovalPolicy.RETAIN, // スタックを消してもデータは残す
@@ -212,6 +214,8 @@ export class WTicketStack extends cdk.Stack {
     api.addRoutes({ path: '/public/booking/{id}/wait', methods: [POST], integration, authorizer: none });
     api.addRoutes({ path: '/public/waits/{id}', methods: [GET], integration, authorizer: none });
     api.addRoutes({ path: '/public/waits/{id}/cancel', methods: [POST], integration, authorizer: none });
+    api.addRoutes({ path: '/public/mypage', methods: [POST], integration, authorizer: none });
+    api.addRoutes({ path: '/public/mypage/link', methods: [POST], integration, authorizer: none });
 
     const stage = api.defaultStage?.node.defaultChild as apigw.CfnStage;
     // 総当たり・連打を防ぐ (入場ゲートで数台が同時に読んでも足りる量)
@@ -236,6 +240,8 @@ export class WTicketStack extends cdk.Stack {
           wssoClientId,
           region: this.region,
           siteUrl,
+          // 予約の確認メール・マイページのリンクを送れるか
+          mail: props.mail,
         }),
       ],
       destinationBucket: siteBucket,

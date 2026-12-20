@@ -3,7 +3,7 @@ import { StrictMode, useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { availabilityMark, formatDate, formatSlot } from '../../../api/src/logic';
 import type { BookingInput, PublicBooking, PublicSlot } from '../../../api/src/types';
-import { loadConfig } from '../shared/config';
+import { getConfig, loadConfig } from '../shared/config';
 import { HttpError, request } from '../shared/http';
 import { orderPath, saveOrder, savedOrders, savedPath, waitPath } from './saved';
 import { CLOSE_OPTIONS } from '../../../api/src/types';
@@ -21,7 +21,8 @@ function Brand() {
   return (
     <header className="rv-brand">
       <div className="rv-brand-in">
-        W-<span>ticket</span>
+        <div>W-<span>ticket</span></div>
+        <a className="rv-brand-link" href="/mypage.html">マイページ</a>
       </div>
     </header>
   );
@@ -102,7 +103,7 @@ function Flow({ booking, refresh }: { booking: PublicBooking; refresh: () => Pro
     setError('');
     try {
       const body: BookingInput = { slotId: slot.id, quantity: qty, holderName: name.trim() };
-      if (booking.askEmail || (waitMode && email.trim())) body.email = email.trim();
+      if (email.trim()) body.email = email.trim();
       if (booking.needPass) body.pass = pass;
       const label = formatSlot(slot.date, slot.time);
       if (waitMode) {
@@ -223,13 +224,19 @@ function Flow({ booking, refresh }: { booking: PublicBooking; refresh: () => Pro
               <input value={name} onChange={(e) => setName(e.target.value)} maxLength={60} autoComplete="name" />
               <small>入場チケットに表示されます (代表者のお名前)</small>
             </label>
-            {(booking.askEmail || waitMode) && (
+            {(booking.askEmail || waitMode || getConfig().mail) && (
               <label className="rv-field">
                 <span>
                   メールアドレス{booking.askEmail ? <span className="req">必須</span> : <span className="opt">任意</span>}
                 </span>
                 <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} maxLength={200} autoComplete="email" inputMode="email" />
-                <small>{waitMode ? '入れておくと、繰り上がって予約が取れたときにメールでお知らせします' : '主催者からの連絡用です。予約時にメールは届きません'}</small>
+                <small>
+                  {waitMode
+                    ? '入れておくと、繰り上がって予約が取れたときにメールでお知らせします'
+                    : getConfig().mail
+                      ? '予約の確認メール (チケットの URL) が届きます。マイページでこのアドレスの予約をまとめて見られます'
+                      : '主催者からの連絡用です。予約時にメールは届きません'}
+                </small>
               </label>
             )}
             {booking.needPass && (
@@ -273,6 +280,12 @@ function Flow({ booking, refresh }: { booking: PublicBooking; refresh: () => Pro
               次のページで、何番目か・繰り上がったかを確かめられます。
               <br />
               ページの URL は他の人に教えないでください (この端末にも控えを残しています)。
+              {email.trim() && getConfig().mail && (
+                <>
+                  <br />
+                  <b>{email.trim()}</b> に確認メールを送りました。届かないときは迷惑メールのフォルダもご確認ください。
+                </>
+              )}
             </p>
             <a className="rv-btn gold wide" style={{ marginTop: 16 }} href={waitPath(orderId)}>キャンセル待ちの状況を見る</a>
           </div>

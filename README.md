@@ -11,6 +11,7 @@ Google Apps Script + スプレッドシートで作っていた版 (`legacy-gas/
 | チケット | `/ticket.html?ticket=<ID>` | 参加者 | なし |
 | 予約 | `/reserve.html?event=<イベント ID>` | 参加者 | なし (合言葉を付けられる) |
 | 予約の内容 | `/order.html?order=<予約 ID>` | 予約した人 | なし (URL を知っている人だけ) |
+| マイページ | `/mypage.html` | 予約した人 | メールで届くリンク (7 日間) |
 
 | 機能 | 内容 |
 |---|---|
@@ -37,7 +38,7 @@ Google Apps Script + スプレッドシートで作っていた版 (`legacy-gas/
 | ディレクトリ | 内容 |
 |---|---|
 | `api/` | Lambda (TypeScript)。`logic.ts` は DynamoDB に依存しない処理 (画面からも読み込む) |
-| `web/` | 画面 (React + Vite)。`index.html` / `scan.html` / `ticket.html` / `reserve.html` / `order.html` の 5 ページ |
+| `web/` | 画面 (React + Vite)。`index.html` / `scan.html` / `ticket.html` / `reserve.html` / `order.html` / `mypage.html` の 6 ページ |
 | `infra/` | AWS CDK。S3 / CloudFront / API Gateway / Lambda / DynamoDB / SES |
 | `docs/wakalabo-apps.patch` | wakalabo-apps に W-ticket を登録する変更 |
 | `legacy-gas/` | 旧 GAS 版 (参考。デプロイしない) |
@@ -125,6 +126,8 @@ wakalabo-apps をデプロイすると、グループ `app-w-ticket` が作ら�
 出てくる URL か QR コードを参加者に渡すと、参加者はカレンダーで日時を選び、枚数と名前を入れてチケットを受け取れます。回ごとに定員になるか、イベントを終了にすると締め切られます。
 予約で取られたチケットは、一覧の「発行」の欄が「予約 <予約番号>」になり、回の日時が出ます。予約が入った回は消せません。
 「締め切り・キャンセル」で、予約・キャンセルの締め切り (開始まで〜2 日前)、予約した人が自分でキャンセルできるか、満席の回のキャンセル待ちを決められます。キャンセル待ちは、空きが出ると先に並んだ人から自動で繰り上がります (メールを入れた人にはお知らせが届きます)。
+
+予約のときにメールアドレスを入れた人には、予約の確認メール (チケットの URL・キャンセルの締め切り) が届きます。予約ページ・予約の内容の右上の「マイページ」で、メールアドレスを入れるとリンク (7 日間有効) が届き、そのアドレスの予約とキャンセル待ちをまとめて見られます。迷惑メールに使われないように、1 つのアドレスに送るのは 1 日 10 通まで、お名前に URL は入れられません。この機能より前の予約はマイページに出ません (予約の内容の URL・この端末の控えからは開けます)。
 
 ## メールを送れるようにする (Amazon SES)
 

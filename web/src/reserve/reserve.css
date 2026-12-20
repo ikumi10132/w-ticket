@@ -28,7 +28,8 @@ button { font: inherit; color: inherit; }
 
 /* ---- 上の帯 ---- */
 .rv-brand { background: var(--card); border-bottom: 1px solid var(--line); }
-.rv-brand-in { max-width: 720px; margin: 0 auto; padding: calc(10px + env(safe-area-inset-top)) 16px 10px; font-weight: 700; font-size: 14px; letter-spacing: 0.06em; color: var(--ink); }
+.rv-brand-in { max-width: 720px; margin: 0 auto; padding: calc(10px + env(safe-area-inset-top)) 16px 10px; font-weight: 700; font-size: 14px; letter-spacing: 0.06em; color: var(--ink); display: flex; align-items: center; justify-content: space-between; }
+.rv-brand-link { font-size: 13px; font-weight: 500; letter-spacing: 0; color: var(--ink); text-decoration: none; border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px; }
 .rv-brand-in span { color: var(--gold); }
 .rv-hero { background: linear-gradient(135deg, var(--ink) 0%, var(--ink-soft) 100%); color: #fff; }
 .rv-hero-in { max-width: 720px; margin: 0 auto; padding: 28px 16px 26px; }
@@ -151,3 +152,18 @@ button { font: inherit; color: inherit; }
 .rv-btn.danger { background: none; color: var(--danger); border: 1.5px solid #f0c9c6; }
 .tix-btn.danger { color: var(--danger); }
 .rv-cancelled { font-size: 13px; color: var(--muted); margin-top: 6px; }
+
+/* ---- マイページ ---- */
+.mp-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.mp-item { display: block; position: relative; padding: 12px 36px 12px 14px; border: 1px solid var(--line); border-radius: 12px; color: var(--text); text-decoration: none; background: #fff; }
+.mp-item:active { background: #f5f6f9; }
+.mp-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.mp-badge { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: #eef0f4; color: var(--muted); }
+.mp-badge.ok { background: #e3f3ea; color: var(--ok); }
+.mp-badge.wait { background: #f8efdc; color: #8a6418; }
+.mp-badge.off { background: #f9e4e2; color: var(--danger); }
+.mp-qty { font-size: 12px; color: var(--muted); }
+.mp-name { font-weight: 700; margin-top: 6px; line-height: 1.4; }
+.mp-meta { display: flex; flex-wrap: wrap; gap: 2px 12px; font-size: 12px; color: var(--muted); margin-top: 4px; }
+.mp-go { position: absolute; right: 14px; top: 50%; margin-top: -12px; font-size: 22px; line-height: 24px; color: var(--muted); }
+.mp-link { background: none; border: 0; padding: 0; margin-top: 8px; font: inherit; font-size: 12px; color: var(--ink); text-decoration: underline; cursor: pointer; }

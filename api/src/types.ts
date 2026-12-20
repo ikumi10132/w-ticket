@@ -228,6 +228,29 @@ export interface PublicOrder {
   closesAt: string;
 }
 
+/** マイページの 1 件 (予約かキャンセル待ち) */
+export interface MyItem {
+  kind: 'order' | 'wait';
+  id: string;
+  eventName: string;
+  venue: string;
+  slotDate: string;
+  slotTime: string;
+  quantity: number;
+  /** active = これから / used = 全部入場済み / past = 回が終わった / cancelled / waiting / promoted / expired */
+  status: 'active' | 'used' | 'past' | 'cancelled' | WaitStatus;
+  /** waiting のとき何番目か */
+  position: number;
+  createdAt: string;
+}
+
+export interface MyPage {
+  /** 一部を隠したメールアドレス */
+  email: string;
+  expiresAt: string;
+  items: MyItem[];
+}
+
 /** POST /public/booking/{id}/wait (キャンセル待ちに並ぶ) */
 export type WaitInput = BookingInput;
 
